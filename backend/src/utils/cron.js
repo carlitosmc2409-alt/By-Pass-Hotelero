@@ -112,9 +112,9 @@ async function expireReservations() {
       where: { reservationId: { in: ids }, isActive: true },
       data: { isActive: false },
     }),
-    // Marcar habitaciones en limpieza tras vencer estadía
+    // Marcar habitaciones en limpieza tras vencer estadía (no sobrescribe MAINTENANCE/DISABLED)
     prisma.room.updateMany({
-      where: { id: { in: roomIds }, status: 'OCCUPIED' },
+      where: { id: { in: roomIds }, status: { in: ['OCCUPIED', 'AVAILABLE'] } },
       data: { status: 'CLEANING' },
     }),
   ])
