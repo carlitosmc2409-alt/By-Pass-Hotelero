@@ -225,7 +225,9 @@ class _RoomDetailScreenState extends State<RoomDetailScreen> {
                               ),
                               const SizedBox(width: 4),
                               Text(
-                                '5.0',
+                                hotel.rating > 0
+                                    ? hotel.rating.toStringAsFixed(1)
+                                    : 'Nuevo',
                                 style: TextStyle(
                                   color: AppTheme.textPrimary,
                                   fontWeight: FontWeight.w800,

@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kDebugMode, kIsWeb;
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -44,6 +44,11 @@ class OwnerApiClient {
   static Future<void> setCustomBaseUrl(String url) async {
     final clean = url.trim().replaceAll(RegExp(r'/+$'), '');
     if (clean.isEmpty) return;
+    final parsed = Uri.tryParse(clean);
+    if (parsed == null || !parsed.hasScheme || parsed.host.isEmpty) return;
+    if (!kDebugMode && parsed.scheme != 'https') {
+      throw const OwnerApiException(400, 'En producción la URL del servidor debe usar HTTPS');
+    }
     baseUrl = clean;
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -126,12 +131,18 @@ class OwnerApiClient {
       }
       if (cleaningHotelId != null) {
         await prefs.setString(_kCleaningHotelIdKey, cleaningHotelId);
+      } else {
+        await prefs.remove(_kCleaningHotelIdKey);
       }
       if (cleaningHotelName != null) {
         await prefs.setString(_kCleaningHotelNameKey, cleaningHotelName);
+      } else {
+        await prefs.remove(_kCleaningHotelNameKey);
       }
       if (staffName != null) {
         await prefs.setString(_kStaffNameKey, staffName);
+      } else {
+        await prefs.remove(_kStaffNameKey);
       }
     } catch (_) {}
   }
@@ -175,15 +186,29 @@ class OwnerApiClient {
     };
   }
 
-  Future<bool> _tryRefreshToken() async {
+  Future<bool>? _refreshInFlight;
+
+  Future<bool> _tryRefreshToken() {
+    final existing = _refreshInFlight;
+    if (existing != null) return existing;
+    final future = _performRefreshToken().whenComplete(() {
+      _refreshInFlight = null;
+    });
+    _refreshInFlight = future;
+    return future;
+  }
+
+  Future<bool> _performRefreshToken() async {
     final rt = _refreshToken;
     if (rt == null || rt.isEmpty) return false;
     try {
-      final res = await http.post(
-        Uri.parse('$baseUrl/auth/refresh'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'refreshToken': rt}),
-      );
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/auth/refresh'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'refreshToken': rt}),
+          )
+          .timeout(const Duration(seconds: 15));
       if (res.statusCode >= 200 && res.statusCode < 300) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         final newAccess = data['accessToken'] as String?;
@@ -281,18 +306,28 @@ class OwnerApiClient {
     Future<http.Response> Function() requestFn, {
     bool allowRefresh = true,
   }) async {
-    var res = await requestFn();
+    var res = await requestFn().timeout(const Duration(seconds: 20));
     if (res.statusCode == 401 && allowRefresh && _refreshToken != null) {
       final refreshed = await _tryRefreshToken();
       if (refreshed) {
-        res = await requestFn();
+        res = await requestFn().timeout(const Duration(seconds: 20));
       }
     }
     return _decode(res);
   }
 
   Future<dynamic> _decode(http.Response res) async {
-    final decoded = res.body.isNotEmpty ? jsonDecode(res.body) : {};
+    dynamic decoded = {};
+    if (res.body.isNotEmpty) {
+      try {
+        decoded = jsonDecode(res.body);
+      } on FormatException {
+        throw OwnerApiException(
+          res.statusCode,
+          'Respuesta inesperada del servidor (HTTP ${res.statusCode})',
+        );
+      }
+    }
     if (res.statusCode >= 200 && res.statusCode < 300) {
       return decoded;
     }

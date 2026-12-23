@@ -1,4 +1,43 @@
 const { prisma } = require('../../config/database')
+const env = require('../../config/env')
+const { validateHotelIcalToken, hashValue } = require('../../utils/crypto')
+
+function escapeIcalText(value) {
+  return String(value ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/\r?\n/g, ' ')
+    .replace(/;/g, '\\;')
+    .replace(/,/g, '\\,')
+}
+
+function safeFilename(value, fallback = 'hotel') {
+  const clean = String(value ?? '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)
+  return clean || fallback
+}
+
+function verifyIcalAccess(request, reply, hotelId) {
+  const key = request.query?.key ? String(request.query.key) : ''
+  if (key) {
+    if (!validateHotelIcalToken(hotelId, key)) {
+      reply.status(401).send({
+        statusCode: 401,
+        error: 'Unauthorized',
+        message: 'Token de suscripción iCal inválido',
+      })
+      return false
+    }
+    return true
+  }
+  if (env.isProd()) {
+    reply.status(401).send({
+      statusCode: 401,
+      error: 'Unauthorized',
+      message: 'Se requiere parámetro ?key= válido para acceder al feed iCal en producción',
+    })
+    return false
+  }
+  return true
+}
 
 function formatIcalDate(date) {
   const d = new Date(date)
@@ -10,8 +49,8 @@ function formatIcalDate(date) {
  */
 function buildIcsFeed({ hotel, room = null, reservations }) {
   const calName = room
-    ? `StayPass - ${hotel.name} (Suite ${room.name})`
-    : `StayPass - ${hotel.name} (Todas las suites)`
+    ? `StayPass - ${escapeIcalText(hotel.name)} (Suite ${escapeIcalText(room.name)})`
+    : `StayPass - ${escapeIcalText(hotel.name)} (Todas las suites)`
 
   const lines = [
     'BEGIN:VCALENDAR',
@@ -26,10 +65,10 @@ function buildIcsFeed({ hotel, room = null, reservations }) {
   const nowIcal = formatIcalDate(new Date())
 
   for (const res of reservations) {
-    const roomName = res.room?.name || 'Suite'
+    const roomName = escapeIcalText(res.room?.name || 'Suite')
     const start = formatIcalDate(res.checkIn)
     const end = formatIcalDate(res.checkOut)
-    const uid = `res-${res.id}@staypass.hotel`
+    const uid = `${hashValue(`ical:${res.id}`).slice(0, 24)}@staypass.hotel`
 
     lines.push(
       'BEGIN:VEVENT',
@@ -37,8 +76,8 @@ function buildIcsFeed({ hotel, room = null, reservations }) {
       `DTSTAMP:${nowIcal}`,
       `DTSTART:${start}`,
       `DTEND:${end}`,
-      `SUMMARY:Ocupado - Suite ${roomName} (StayPass Direct)`,
-      `DESCRIPTION:Reserva confirmada en StayPass PMS (${res.status}). Bloqueado para sincronización de canales (Booking/Airbnb).`,
+      `SUMMARY:Ocupado - Suite ${roomName}`,
+      'DESCRIPTION:Reserva bloqueada por StayPass PMS.',
       'STATUS:CONFIRMED',
       'END:VEVENT'
     )
@@ -51,6 +90,8 @@ function buildIcsFeed({ hotel, room = null, reservations }) {
 // GET /api/v1/integrations/ical/:hotelId.ics
 async function handleHotelIcal(request, reply) {
   const { hotelId } = request.params
+  if (!verifyIcalAccess(request, reply, hotelId)) return
+
   const hotel = await prisma.hotel.findUnique({
     where: { id: hotelId },
     select: { id: true, name: true, slug: true },
@@ -75,13 +116,15 @@ async function handleHotelIcal(request, reply) {
   const icsData = buildIcsFeed({ hotel, reservations })
 
   reply.header('Content-Type', 'text/calendar; charset=utf-8')
-  reply.header('Content-Disposition', `inline; filename="${hotel.slug || 'hotel'}-reservations.ics"`)
+  reply.header('Content-Disposition', `inline; filename="${safeFilename(hotel.slug, 'hotel')}-reservations.ics"`)
   return reply.send(icsData)
 }
 
 // GET /api/v1/integrations/ical/:hotelId/:roomId.ics
 async function handleRoomIcal(request, reply) {
   const { hotelId, roomId } = request.params
+  if (!verifyIcalAccess(request, reply, hotelId)) return
+
   const hotel = await prisma.hotel.findUnique({
     where: { id: hotelId },
     select: { id: true, name: true, slug: true },
@@ -109,7 +152,7 @@ async function handleRoomIcal(request, reply) {
   const icsData = buildIcsFeed({ hotel, room, reservations })
 
   reply.header('Content-Type', 'text/calendar; charset=utf-8')
-  reply.header('Content-Disposition', `inline; filename="room-${room.name}-reservations.ics"`)
+  reply.header('Content-Disposition', `inline; filename="room-${safeFilename(room.name, 'suite')}-reservations.ics"`)
   return reply.send(icsData)
 }
 

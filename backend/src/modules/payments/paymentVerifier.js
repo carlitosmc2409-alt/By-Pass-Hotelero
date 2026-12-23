@@ -3,30 +3,12 @@ const env = require('../../config/env')
 const { decryptField } = require('../../utils/fieldCrypto')
 const { round2 } = require('../../utils/rates')
 const { emitRealtimeEvent } = require('../../utils/eventBus')
+const {
+  EXTENSION_PREFIX,
+  ROOM_SERVICE_PREFIX,
+  parseRoomServiceNote,
+} = require('../../utils/hotelSettings')
 const { extractBdvNotificationWithAI } = require('./bdvAiExtractor')
-
-const EXTENSION_PREFIX = 'EXTENSION_OF:'
-const ROOM_SERVICE_PREFIX = 'ROOM_SERVICE_OF:'
-
-function parseRoomServiceNote(notes) {
-  if (!notes || typeof notes !== 'string' || !notes.startsWith(ROOM_SERVICE_PREFIX)) {
-    return null
-  }
-  const rest = notes.slice(ROOM_SERVICE_PREFIX.length)
-  const sepIdx = rest.indexOf('|')
-  if (sepIdx === -1) return { parentReservationId: rest, items: [], guestNote: '' }
-  const parentReservationId = rest.slice(0, sepIdx)
-  try {
-    const parsed = JSON.parse(rest.slice(sepIdx + 1))
-    return {
-      parentReservationId,
-      items: Array.isArray(parsed.items) ? parsed.items : [],
-      guestNote: parsed.guestNote || '',
-    }
-  } catch (_) {
-    return { parentReservationId, items: [], guestNote: '' }
-  }
-}
 
 function normalizeRef(ref) {
   return String(ref || '').replace(/\D/g, '')
@@ -60,7 +42,7 @@ function parseBdvNotificationText(rawText) {
 
   let headerText = rawText
   let concept = null
-  const conceptMatch = rawText.match(/\b(?:Concepto|Motivo)\s*[:.-]\s*(.+)$/i)
+  const conceptMatch = rawText.match(/\b(?:Concepto|Motivo)\s*[:.-]\s*([\s\S]*)$/i)
   if (conceptMatch) {
     concept = conceptMatch[1].trim()
     headerText = rawText.slice(0, conceptMatch.index).trim()
@@ -101,25 +83,45 @@ function referencesMatch(guestRef, bankRef) {
   return false
 }
 
+function normalizeCedulaId(val) {
+  const s = String(val || '').trim().toUpperCase().replace(/[^VE0-9]/g, '')
+  return s
+}
+
 function verifyPayerMatchesGuest(bankEvent, guest) {
+  let matchedFields = 0
   if (bankEvent.payerPhone && guest.paymentPhone) {
     const guestPhone = decryptField(guest.paymentPhone)
     if (normalizeVePhone(bankEvent.payerPhone) !== normalizeVePhone(guestPhone)) {
       return { ok: false, field: 'payerPhone' }
     }
+    matchedFields++
   }
   if (bankEvent.payerCedula && guest.paymentCedula) {
     const guestCedula = decryptField(guest.paymentCedula)
-    if (normalizeDigits(bankEvent.payerCedula) !== normalizeDigits(guestCedula)) {
+    const evId = normalizeCedulaId(bankEvent.payerCedula)
+    const guId = normalizeCedulaId(guestCedula)
+    const hasLetterEv = /^[VE]/.test(evId)
+    const hasLetterGu = /^[VE]/.test(guId)
+    const matches = hasLetterEv && hasLetterGu
+      ? evId === guId
+      : normalizeDigits(evId) === normalizeDigits(guId) && normalizeDigits(evId).length >= 6
+    if (!matches) {
       return { ok: false, field: 'payerCedula' }
     }
+    matchedFields++
   }
   if (bankEvent.payerBank && guest.paymentBank) {
     if (String(bankEvent.payerBank) !== String(guest.paymentBank)) {
       return { ok: false, field: 'payerBank' }
     }
+    matchedFields++
   }
-  return { ok: true }
+  // Fail-closed: exigir al menos un identificador coincidente para auto-aprobar
+  if (matchedFields === 0) {
+    return { ok: false, field: 'missing_payer_identity' }
+  }
+  return { ok: true, matchedFields }
 }
 
 /**
@@ -163,16 +165,34 @@ async function activateApprovedPaymentInTx(tx, { payment, reservation, confirmed
     updatePayload.gatewayRef = normalizeRef(manualData.gatewayRef)
   }
 
-  await tx.payment.update({
-    where: { id: payment.id },
+  // Reclamo atómico de pago (evita doble aprobación / doble extensión por carreras concurrentes)
+  const claimedPayment = await tx.payment.updateMany({
+    where: {
+      id: payment.id,
+      status: { in: ['PENDING', 'PENDING_REVIEW'] },
+    },
     data: updatePayload,
   })
+  if (claimedPayment.count !== 1) {
+    const err = new Error('Este pago ya fue procesado concurrentemente')
+    err.statusCode = 409
+    throw err
+  }
 
+  // Reclamo atómico del evento bancario (evita double-spend de un mismo Pago Móvil en dos reservas)
   if (matchingEventId) {
-    await tx.bankEvent.update({
-      where: { id: matchingEventId },
+    const claimedEvent = await tx.bankEvent.updateMany({
+      where: {
+        id: matchingEventId,
+        matchedPaymentId: null,
+      },
       data: { matchedPaymentId: payment.id },
     })
+    if (claimedEvent.count !== 1) {
+      const err = new Error('Esta notificación bancaria ya fue conciliada con otro pago')
+      err.statusCode = 409
+      throw err
+    }
   }
 
   if (roomServiceInfo) {
@@ -460,6 +480,30 @@ async function recordBankEvent(input) {
     throw err
   }
 
+  // Idempotencia ante reintentos del puente Android BDV / red inestable (mismo hotel + ref + monto en 24h)
+  const existingEvent = await prisma.bankEvent.findFirst({
+    where: {
+      hotelId: input.hotelId,
+      reference,
+      amountVes,
+      receivedAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+    },
+    orderBy: { receivedAt: 'desc' },
+  })
+
+  if (existingEvent) {
+    let reconciliation = null
+    if (existingEvent.matchedPaymentId) {
+      reconciliation = {
+        matched: true,
+        alreadyProcessed: true,
+        bankEventId: existingEvent.id,
+        matchedPaymentId: existingEvent.matchedPaymentId,
+      }
+    }
+    return { bankEvent: existingEvent, reconciliation, usedAiFallback, duplicate: true }
+  }
+
   const bankEvent = await prisma.bankEvent.create({
     data: {
       hotelId: input.hotelId,
@@ -508,7 +552,7 @@ async function recordBankEvent(input) {
           reservation: { include: { guest: true } },
         },
         orderBy: { createdAt: 'desc' },
-        take: 25,
+        take: 200,
       })
 
       const exactMatches = openUnreported.filter(p => {

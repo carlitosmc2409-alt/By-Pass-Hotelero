@@ -9,49 +9,24 @@ const createReviewSchema = z.object({
   comment: z.string().max(500).optional().default(''),
 })
 
-// Reseñas base iniciales de alta reputación (Booking-like verified social proof)
-const DEFAULT_SEED_REVIEWS = [
-  {
-    id: 'seed-rev-1',
-    guestName: 'Huésped Verificado',
-    rating: 5,
-    tags: ['Privacidad Total', 'Check-in Autónomo', 'Limpieza Impecable'],
-    comment: 'Llegada completamente autónoma y discreta. El QR abrió la barrera y la cerradura de la suite en segundos sin pasar por recepción.',
-    roomName: 'Suite Presidencial',
-    createdAt: '2026-11-18T14:22:00Z',
-  },
-  {
-    id: 'seed-rev-2',
-    guestName: 'Viajero Frecuente',
-    rating: 5,
-    tags: ['Pago Móvil Instantáneo', 'WiFi Veloz', 'Aire Acondicionado'],
-    comment: 'El pago por Pago Móvil se acreditó en 5 segundos automáticamente. La cama y el jacuzzi de primera calidad.',
-    roomName: 'Suite Deluxe',
-    createdAt: '2026-11-19T20:45:00Z',
-  },
-  {
-    id: 'seed-rev-3',
-    guestName: 'Huésped Ejecutivo',
-    rating: 4,
-    tags: ['Discreción Absoluta', 'Pasaplatos Inteligente'],
-    comment: 'Excelente servicio de pasaplatos para room service sin contacto visual. Muy recomendado.',
-    roomName: 'Suite Ejecutiva',
-    createdAt: '2026-11-20T09:15:00Z',
-  },
-]
-
+// Cálculo honesto de reputación: únicamente reseñas verificadas reales del hotel (sin inflado artificial ni PII)
 function computeHotelReviewsData(hotelSettings) {
-  const customReviews = Array.isArray(hotelSettings?.reviews) ? hotelSettings.reviews : []
-  const allReviews = [...customReviews, ...DEFAULT_SEED_REVIEWS]
-
-  const total = allReviews.length
-  const sum = allReviews.reduce((acc, r) => acc + (Number(r.rating) || 5), 0)
-  const averageRating = total > 0 ? Math.round((sum / total) * 10) / 10 : 4.9
+  const realReviews = Array.isArray(hotelSettings?.reviews) ? hotelSettings.reviews : []
+  const total = realReviews.length
+  const sum = realReviews.reduce((acc, r) => acc + (Number(r.rating) || 0), 0)
+  const averageRating = total > 0 ? Math.round((sum / total) * 10) / 10 : null
 
   return {
     averageRating,
-    reviewsCount: total + 38, // base de huéspedes históricos satisfechos
-    reviews: allReviews.slice(0, 15),
+    reviewsCount: total,
+    reviews: realReviews.slice(0, 20).map(r => ({
+      id: r.id,
+      guestName: 'Huésped verificado',
+      rating: r.rating,
+      tags: Array.isArray(r.tags) ? r.tags : [],
+      comment: r.comment || '',
+      createdAt: r.createdAt,
+    })),
   }
 }
 
@@ -76,6 +51,14 @@ async function handleCreateReview(request, reply) {
 
   if (reservation.guestId !== request.user.id) {
     return reply.status(403).send({ message: 'Solo el huésped de esta reserva puede calificar' })
+  }
+
+  if (
+    !['ACTIVE', 'COMPLETED', 'EXPIRED'].includes(reservation.status) ||
+    reservation.notes?.startsWith('ROOM_SERVICE_OF:') ||
+    reservation.notes?.startsWith('EXTENSION_OF:')
+  ) {
+    return reply.status(400).send({ message: 'Solo puedes calificar una estadía válida y confirmada' })
   }
 
   const hotel = reservation.room.hotel

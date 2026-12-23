@@ -166,7 +166,11 @@ class _QrStayScreenState extends State<QrStayScreen> {
   Uint8List? _decodeQrPng(String dataUrl) {
     final idx = dataUrl.indexOf('base64,');
     if (idx == -1) return null;
-    return base64Decode(dataUrl.substring(idx + 7));
+    try {
+      return base64Decode(dataUrl.substring(idx + 7));
+    } on FormatException {
+      return null;
+    }
   }
 
   RoomModel _resolvedRoom(QrAccessData qr) {
@@ -467,7 +471,9 @@ class _QrStayScreenState extends State<QrStayScreen> {
                                   Navigator.of(ctx).pop(order);
                                 }
                               } on Object catch (err) {
-                                setModalState(() => submitting = false);
+                                if (ctx.mounted) {
+                                  setModalState(() => submitting = false);
+                                }
                                 if (context.mounted) {
                                   ScaffoldMessenger.of(context).showSnackBar(
                                     SnackBar(content: Text(err.toString())),
@@ -490,6 +496,7 @@ class _QrStayScreenState extends State<QrStayScreen> {
         );
       },
     );
+    noteCtrl.dispose();
 
     if (createdOrder != null && mounted) {
       final paid = await Navigator.of(context).push<bool>(
@@ -509,14 +516,45 @@ class _QrStayScreenState extends State<QrStayScreen> {
   }
 
   Future<void> _checkout() async {
-    await widget.api.checkoutReservation(widget.reservationId);
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('Check-out completado. Tu llave QR fue desactivada.'),
+    if (_busyAction) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Confirmar check-out'),
+        content: const Text(
+          'Al finalizar tu estadía, tu llave QR se desactivará de inmediato y la habitación pasará a limpieza.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancelar'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Finalizar estadía'),
+          ),
+        ],
       ),
     );
-    Navigator.of(context).pop();
+    if (confirmed != true || !mounted) return;
+    setState(() => _busyAction = true);
+    try {
+      await widget.api.checkoutReservation(widget.reservationId);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Check-out completado. Tu llave QR fue desactivada.'),
+        ),
+      );
+      Navigator.of(context).pop();
+    } on Object catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('No se pudo completar el check-out: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _busyAction = false);
+    }
   }
 
   String _formatDateTime(DateTime dt) {

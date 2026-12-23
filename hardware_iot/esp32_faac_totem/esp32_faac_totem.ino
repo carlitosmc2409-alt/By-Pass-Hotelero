@@ -29,6 +29,12 @@
 #include <HTTPClient.h>
 #include <WebServer.h>
 #include <ArduinoJson.h>
+#include <esp_timer.h>
+#include <esp_task_wdt.h>
+
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+#error "GPIO26 (SPICS1) y GPIO33 (SPIIO4) entran en conflicto con flash/PSRAM en ESP32-S3. Remapear pines antes de compilar."
+#endif
 
 // ── 1. CREDENCIALES GENERADAS DESDE EL PANEL DEL PROPIETARIO ────────────────
 const char* WIFI_SSID       = "RED_MOTEL_IOT";
@@ -62,33 +68,41 @@ constexpr unsigned long HEARTBEAT_INTERVAL   = 15000; // Telemetría cada 15s
 HardwareSerial ScannerSerial(2);
 WebServer localServer(80);
 
-// Estado no bloqueante del relé OPEN-A
-bool relayClosed = false;
+// Estado no bloqueante del relé OPEN-A (protegido con esp_timer hardware)
+volatile bool relayClosed = false;
 unsigned long relayOpenedAtMs = 0;
 unsigned long relayTargetDurationMs = DEFAULT_PULSE_MS;
-unsigned long lastPulseFinishedMs = 0;
+volatile unsigned long lastPulseFinishedMs = 0;
+volatile bool hasExecutedPulse = false;
 unsigned long totalPulsesExecuted = 0;
+esp_timer_handle_t relayCutoffTimer = nullptr;
+unsigned long buzzerOffAtMs = 0;
 
 // Antirrebote de lectura óptica UART
 String uartBuffer = "";
+bool uartOverflow = false;
 String lastScannedToken = "";
 unsigned long lastScanMs = 0;
 unsigned long lastHeartbeatMs = 0;
+unsigned long lastWifiAttemptMs = 0;
+unsigned long wifiBackoffMs = 5000;
 
-// ── UTILIDADES DE SEÑALIZACIÓN ACÚSTICA Y LUMINOSA ──────────────────────────
-void beepTone(int count, int durationMs) {
-  for (int i = 0; i < count; i++) {
-    digitalWrite(PIN_BUZZER, HIGH);
-    delay(durationMs);
-    digitalWrite(PIN_BUZZER, LOW);
-    if (i + 1 < count) delay(70);
-  }
+static void IRAM_ATTR onRelayCutoffTimer(void*) {
+  digitalWrite(PIN_RELAY_OPEN_A, LOW);
+  relayClosed = false;
+  lastPulseFinishedMs = millis();
 }
 
-void triggerDryContactPulse(unsigned long requestedMs) {
+// ── UTILIDADES DE SEÑALIZACIÓN ACÚSTICA Y LUMINOSA ──────────────────────────
+void beepNonBlocking(unsigned long durationMs) {
+  digitalWrite(PIN_BUZZER, HIGH);
+  buzzerOffAtMs = millis() + durationMs;
+}
+
+bool triggerDryContactPulse(unsigned long requestedMs, unsigned long* appliedMsOut = nullptr) {
   // Evitar re-enclavamiento continuo o manipulación si el relé ya está activo o en cooldown
-  if (relayClosed) return;
-  if (millis() - lastPulseFinishedMs < RELAY_COOLDOWN_MS) return;
+  if (relayClosed) return false;
+  if (hasExecutedPulse && (millis() - lastPulseFinishedMs < RELAY_COOLDOWN_MS)) return false;
 
   unsigned long safeMs = requestedMs;
   if (safeMs < 200) safeMs = 200;
@@ -99,26 +113,37 @@ void triggerDryContactPulse(unsigned long requestedMs) {
   digitalWrite(PIN_LED_RED, LOW);
 
   relayClosed = true;
+  hasExecutedPulse = true;
   relayOpenedAtMs = millis();
   relayTargetDurationMs = safeMs;
   totalPulsesExecuted++;
 
-  beepTone(2, 85);
+  if (relayCutoffTimer != nullptr) {
+    esp_timer_stop(relayCutoffTimer);
+    esp_timer_start_once(relayCutoffTimer, static_cast<uint64_t>(safeMs) * 1000ULL);
+  }
+  if (appliedMsOut != nullptr) {
+    *appliedMsOut = safeMs;
+  }
+
+  beepNonBlocking(120);
+  return true;
 }
 
 void signalDenied() {
   digitalWrite(PIN_LED_GREEN, LOW);
   digitalWrite(PIN_LED_RED, HIGH);
-  beepTone(1, 360);
+  beepNonBlocking(360);
 }
 
-// Comparación en tiempo constante para evitar ataques de timing en LAN
+// Comparación en tiempo constante (fail-closed: rechaza tokens vacíos/cortos/placeholder)
 bool constantTimeEquals(const String& a, const char* b) {
+  if (b == nullptr) return false;
   size_t lenB = strlen(b);
-  if (a.length() != lenB) return false;
+  if (lenB < 32 || a.length() != lenB) return false;
   uint8_t diff = 0;
   for (size_t i = 0; i < lenB; i++) {
-    diff |= (uint8_t(a[i]) ^ uint8_t(b[i]));
+    diff |= (static_cast<uint8_t>(a[i]) ^ static_cast<uint8_t>(b[i]));
   }
   return diff == 0;
 }
@@ -135,7 +160,7 @@ void setupLocalWebhookServer() {
     doc["safePhotocell"] = digitalRead(PIN_SAFE_PHOTOCELL) == LOW ? "CLEAR" : "OBSTRUCTED";
     doc["relayState"] = relayClosed ? "CLOSED_PULSING" : "OPEN_NO";
     doc["pulseCount"] = totalPulsesExecuted;
-    doc["uptimeSec"] = millis() / 1000;
+    doc["uptimeSec"] = static_cast<uint64_t>(esp_timer_get_time() / 1000000ULL);
     String out;
     serializeJson(doc, out);
     localServer.send(200, "application/json", out);
@@ -143,27 +168,46 @@ void setupLocalWebhookServer() {
 
   localServer.on("/rpc/pulse", HTTP_POST, []() {
     String rxToken = localServer.header("x-hotel-iot-token");
-    if (!constantTimeEquals(rxToken, IOT_TOKEN)) {
+    String rxHotel = localServer.header("x-hotel-id");
+    if (!constantTimeEquals(rxToken, IOT_TOKEN) || (rxHotel.length() > 0 && rxHotel != HOTEL_ID)) {
       localServer.send(401, "application/json", "{\"ok\":false,\"message\":\"Unauthorized IoT token\"}");
       return;
     }
 
+    String plain = localServer.arg("plain");
+    if (plain.length() > 1024) {
+      localServer.send(413, "application/json", "{\"ok\":false,\"message\":\"Payload too large\"}");
+      return;
+    }
+
     JsonDocument body;
-    deserializeJson(body, localServer.arg("plain"));
+    DeserializationError parseErr = deserializeJson(body, plain);
+    if (parseErr) {
+      localServer.send(400, "application/json", "{\"ok\":false,\"message\":\"Invalid JSON payload\"}");
+      return;
+    }
+
     bool dryRun = body["dryRun"] | false;
-    unsigned long pulseMs = body["pulseDurationMs"] | DEFAULT_PULSE_MS;
+    unsigned long requestedMs = body["pulseDurationMs"] | DEFAULT_PULSE_MS;
+    unsigned long appliedMs = 0;
+    bool pulsed = false;
 
     if (!dryRun) {
-      triggerDryContactPulse(pulseMs);
+      pulsed = triggerDryContactPulse(requestedMs, &appliedMs);
+      if (!pulsed) {
+        localServer.send(409, "application/json", "{\"ok\":false,\"message\":\"Relay busy or cooling down\"}");
+        return;
+      }
     }
 
     JsonDocument res;
     res["ok"] = true;
     res["dryRun"] = dryRun;
+    res["pulsed"] = pulsed;
     res["deviceId"] = DEVICE_ID;
     res["terminal"] = "J5:OPEN-A+GND";
     res["relayState"] = dryRun ? "DIAGNOSTIC_OK_NO_PULSE" : "PULSED_NO";
-    res["pulseDurationMs"] = pulseMs;
+    res["pulseDurationMs"] = dryRun ? 0 : appliedMs;
     res["safePhotocell"] = digitalRead(PIN_SAFE_PHOTOCELL) == LOW ? "CLEAR" : "OBSTRUCTED";
     res["opticalReader"] = "GM65_UART_READY";
     res["rssiDbm"] = WiFi.RSSI();
@@ -177,10 +221,10 @@ void setupLocalWebhookServer() {
   localServer.begin();
 }
 
-// Estructura de cola offline para resiliencia ante caídas de internet
+// Estructura de cola offline (tamaño 196 cubre tokens HMAC de 180 bytes sin truncar)
 struct OfflineAccessEvent {
-  char token[160];
-  unsigned long timestampMs;
+  char token[196];
+  uint64_t timestampMs;
   bool granted;
 };
 constexpr int MAX_OFFLINE_EVENTS = 20;
@@ -188,9 +232,16 @@ OfflineAccessEvent offlineQueue[MAX_OFFLINE_EVENTS];
 int offlineQueueCount = 0;
 
 void enqueueOfflineAccess(const String& token, bool granted) {
-  if (offlineQueueCount < MAX_OFFLINE_EVENTS) {
-    strncpy(offlineQueue[offlineQueueCount].token, token.c_str(), sizeof(offlineQueue[offlineQueueCount].token) - 1);
-    offlineQueue[offlineQueueCount].timestampMs = millis();
+  if (offlineQueueCount >= MAX_OFFLINE_EVENTS) return;
+  if (token.length() >= sizeof(offlineQueue[offlineQueueCount].token)) return;
+  int written = snprintf(
+    offlineQueue[offlineQueueCount].token,
+    sizeof(offlineQueue[offlineQueueCount].token),
+    "%s",
+    token.c_str()
+  );
+  if (written > 0 && static_cast<size_t>(written) < sizeof(offlineQueue[offlineQueueCount].token)) {
+    offlineQueue[offlineQueueCount].timestampMs = static_cast<uint64_t>(esp_timer_get_time() / 1000ULL);
     offlineQueue[offlineQueueCount].granted = granted;
     offlineQueueCount++;
   }
@@ -250,13 +301,19 @@ void validateScannedQr(const String& rawToken) {
 
   HTTPClient http;
   String url = String(API_BASE_URL) + "/access/validate";
-  http.begin(url);
+  if (!http.begin(url)) {
+    signalDenied();
+    return;
+  }
   http.setTimeout(3500);
   http.addHeader("Content-Type", "application/json");
+  http.addHeader("x-hotel-id", HOTEL_ID);
+  http.addHeader("x-hotel-iot-token", IOT_TOKEN);
 
   JsonDocument reqDoc;
   reqDoc["token"] = rawToken;
   reqDoc["deviceId"] = DEVICE_ID;
+  reqDoc["hotelId"] = HOTEL_ID;
   String payload;
   serializeJson(reqDoc, payload);
 
@@ -305,7 +362,7 @@ void sendHeartbeat() {
   doc["opticalReader"] = "GM65_UART_READY";
   doc["safePhotocell"] = digitalRead(PIN_SAFE_PHOTOCELL) == LOW ? "CLEAR" : "OBSTRUCTED";
   doc["relayState"] = relayClosed ? "CLOSED_PULSING" : "OPEN_NO";
-  doc["uptimeSec"] = millis() / 1000;
+  doc["uptimeSec"] = static_cast<uint64_t>(esp_timer_get_time() / 1000000ULL);
 
   String body;
   serializeJson(doc, body);
@@ -313,74 +370,104 @@ void sendHeartbeat() {
   http.end();
 }
 
-void connectWifiIfNeeded() {
-  if (WiFi.status() == WL_CONNECTED) return;
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  unsigned long t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 8000) {
-    delay(250);
+void ensureWifiNonBlocking() {
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiBackoffMs = 5000;
+    return;
+  }
+  unsigned long now = millis();
+  if (now - lastWifiAttemptMs >= wifiBackoffMs) {
+    lastWifiAttemptMs = now;
+    WiFi.reconnect();
+    wifiBackoffMs = min(wifiBackoffMs * 2, 60000UL);
   }
 }
 
 void setup() {
-  // CRÍTICO: Fijar nivel LOW ANTES de configurar OUTPUT para evitar glitch al energizar
+  // CRÍTICO: Fijar nivel LOW ANTES de configurar OUTPUT (agregar resistencia pull-down física 10k a GND en GPIO26)
   digitalWrite(PIN_RELAY_OPEN_A, LOW);
   pinMode(PIN_RELAY_OPEN_A, OUTPUT);
   digitalWrite(PIN_RELAY_OPEN_A, LOW);
 
+  digitalWrite(PIN_BUZZER, LOW);
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_LED_GREEN, LOW);
+  pinMode(PIN_LED_RED, HIGH);
   pinMode(PIN_SAFE_PHOTOCELL, INPUT_PULLUP);
   pinMode(PIN_LED_GREEN, OUTPUT);
   pinMode(PIN_LED_RED, OUTPUT);
-  pinMode(PIN_BUZZER, OUTPUT);
-  digitalWrite(PIN_LED_GREEN, LOW);
-  digitalWrite(PIN_LED_RED, HIGH);
-  digitalWrite(PIN_BUZZER, LOW);
+
+  const esp_timer_create_args_t timerArgs = {
+    .callback = &onRelayCutoffTimer,
+    .name = "faac_relay_cutoff"
+  };
+  esp_timer_create(&timerArgs, &relayCutoffTimer);
 
   Serial.begin(115200);
+  ScannerSerial.setRxBufferSize(1024);
   ScannerSerial.begin(9600, SERIAL_8N1, PIN_GM65_RX, PIN_GM65_TX);
+  uartBuffer.reserve(260);
 
-  connectWifiIfNeeded();
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  lastWifiAttemptMs = millis();
+
+  // Watchdog de hardware (15s) para autorecuperar ante bloqueo de socket/lwIP
+  esp_task_wdt_init(15, true);
+  esp_task_wdt_add(NULL);
+
   setupLocalWebhookServer();
   sendHeartbeat();
+  lastHeartbeatMs = millis();
 }
 
 void loop() {
-  // 1. Corte de seguridad no bloqueante del relé OPEN-A
-  if (relayClosed && (millis() - relayOpenedAtMs >= relayTargetDurationMs)) {
-    digitalWrite(PIN_RELAY_OPEN_A, LOW);
+  esp_task_wdt_reset();
+
+  // 1. Apagado no bloqueante de buzzer y resincronización visual tras corte hardware esp_timer
+  if (buzzerOffAtMs > 0 && static_cast<long>(millis() - buzzerOffAtMs) >= 0) {
+    digitalWrite(PIN_BUZZER, LOW);
+    buzzerOffAtMs = 0;
+  }
+  if (!relayClosed) {
     digitalWrite(PIN_LED_GREEN, LOW);
     digitalWrite(PIN_LED_RED, HIGH);
-    relayClosed = false;
-    lastPulseFinishedMs = millis();
   }
 
   // 2. Atender pulsos remotos desde App del Huésped / Panel Propietario
   localServer.handleClient();
 
-  // 3. Leer trama QR entrante desde el lector óptico GM65 (terminada en \r o \n)
+  // 3. Leer trama QR entrante desde el lector óptico GM65 (descartando tramas corruptas/overflow)
   while (ScannerSerial.available()) {
-    char c = (char)ScannerSerial.read();
+    char c = static_cast<char>(ScannerSerial.read());
     if (c == '\r' || c == '\n') {
-      uartBuffer.trim();
-      if (uartBuffer.length() >= 16) {
-        unsigned long now = millis();
-        if (uartBuffer != lastScannedToken || (now - lastScanMs) > SCAN_DEBOUNCE_MS) {
-          lastScannedToken = uartBuffer;
-          lastScanMs = now;
-          validateScannedQr(uartBuffer);
+      if (!uartOverflow) {
+        uartBuffer.trim();
+        if (uartBuffer.length() >= 16) {
+          unsigned long now = millis();
+          if (uartBuffer != lastScannedToken || (now - lastScanMs) > SCAN_DEBOUNCE_MS) {
+            lastScannedToken = uartBuffer;
+            lastScanMs = now;
+            validateScannedQr(uartBuffer);
+          }
         }
       }
       uartBuffer = "";
-    } else if (uartBuffer.length() < 260) {
+      uartOverflow = false;
+    } else if (uartBuffer.length() < 255) {
       uartBuffer += c;
+    } else {
+      uartOverflow = true;
     }
   }
 
-  // 4. Reconexión WiFi y Heartbeat periódico
+  // 4. Reconexión WiFi no bloqueante y Heartbeat periódico
+  ensureWifiNonBlocking();
   if (millis() - lastHeartbeatMs >= HEARTBEAT_INTERVAL) {
     lastHeartbeatMs = millis();
-    connectWifiIfNeeded();
     sendHeartbeat();
   }
 }

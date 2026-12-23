@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StayPass — Infraestructura Autónoma para Hoteles y Moteles</title>
+  <meta name="description" content="Conciliación automática de Pago Móvil BDV Zero-Click, check-in por QR, integración con barreras vehiculares FAAC y tablero de limpieza cero finanzas." />
+  <style>
+    :root {
+      --bg: #141312;
+      --surface: #1D1B1A;
+      --card: #23211F;
+      --border: rgba(255, 255, 255, 0.09);
+      --text: #F3EFEA;
+      --muted: #A69F98;
+      --beige: #D5B399;
+      --gold: #CDA768;
+      --accent: #529E7E;
+      --cyan: #6B9AB8;
+      --radius: 18px;
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    [data-theme="light"] {
+      --bg: #F6F4F0;
+      --surface: #EDE9E2;
+      --card: #FFFFFF;
+      --border: rgba(34, 31, 29, 0.11);
+      --text: #221F1D;
+      --muted: #68625C;
+      --beige: #8C5E42;
+      --gold: #9C7234;
+      --accent: #2F6F55;
+      --cyan: #3A6A88;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 20px;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      backdrop-filter: blur(14px);
+      background: color-mix(in srgb, var(--bg) 85%, transparent);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 16px 0;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 800;
+      font-size: 1.2rem;
+      letter-spacing: -0.02em;
+    }
+    .brand-dot {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--gold), var(--beige));
+    }
+    .nav-actions { display: flex; align-items: center; gap: 10px; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 12px 20px;
+      border-radius: 12px;
+      border: 1px solid transparent;
+      font-weight: 700;
+      font-size: 0.95rem;
+      cursor: pointer;
+      text-decoration: none;
+      transition: transform 0.15s ease, opacity 0.15s ease;
+    }
+    .btn:hover { transform: translateY(-1px); opacity: 0.94; }
+    .btn-primary {
+      background: var(--beige);
+      color: #1A1715;
+    }
+    [data-theme="light"] .btn-primary { color: #FFFFFF; }
+    .btn-ghost {
+      background: transparent;
+      border-color: var(--border);
+      color: var(--text);
+      padding: 10px 14px;
+      font-size: 0.88rem;
+    }
+    .hero {
+      padding: 72px 0 48px;
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 40px;
+      align-items: center;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--gold) 15%, transparent);
+      color: var(--gold);
+      font-size: 0.82rem;
+      font-weight: 700;
+      border: 1px solid color-mix(in srgb, var(--gold) 30%, transparent);
+      margin-bottom: 18px;
+    }
+    h1 {
+      font-size: clamp(2.1rem, 4.4vw, 3.35rem);
+      line-height: 1.08;
+      letter-spacing: -0.03em;
+      margin: 0 0 18px;
+    }
+    h1 span { color: var(--beige); }
+    .hero p {
+      font-size: 1.08rem;
+      color: var(--muted);
+      margin: 0 0 28px;
+      max-width: 58ch;
+    }
+    .hero-cta { display: flex; flex-wrap: wrap; gap: 12px; }
+    .metrics-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 28px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 18px;
+    }
+    .metric {
+      background: var(--surface);
+      padding: 18px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+    }
+    .metric-val {
+      font-size: 1.8rem;
+      font-weight: 800;
+      color: var(--gold);
+      letter-spacing: -0.02em;
+    }
+    .metric-val.green { color: var(--accent); }
+    .metric-val.cyan { color: var(--cyan); }
+    .metric-label { font-size: 0.84rem; color: var(--muted); margin-top: 4px; }
+    section { padding: 52px 0; }
+    h2 {
+      font-size: clamp(1.6rem, 3vw, 2.2rem);
+      letter-spacing: -0.02em;
+      margin: 0 0 10px;
+    }
+    .sub { color: var(--muted); margin: 0 0 28px; max-width: 64ch; }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 18px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 1.15rem; }
+    .card p { margin: 0; color: var(--muted); font-size: 0.94rem; }
+    .roi-wrap {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 24px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 28px;
+    }
+    .field { margin-bottom: 18px; }
+    .field label {
+      display: flex;
+      justify-content: space-between;
+      font-weight: 600;
+      font-size: 0.92rem;
+      margin-bottom: 6px;
+    }
+    .field label span { color: var(--gold); font-variant-numeric: tabular-nums; }
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--beige);
+      cursor: pointer;
+    }
+    .roi-output {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .roi-big {
+      font-size: 2.5rem;
+      font-weight: 900;
+      color: var(--accent);
+      letter-spacing: -0.03em;
+      line-height: 1.05;
+    }
+    .roi-rows {
+      display: grid;
+      gap: 8px;
+      font-size: 0.92rem;
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+    }
+    .roi-row { display: flex; justify-content: space-between; gap: 12px; }
+    .roi-row span:first-child { color: var(--muted); }
+    .plan { position: relative; display: flex; flex-direction: column; gap: 14px; }
+    .plan.popular { border-color: var(--gold); }
+    .plan-badge {
+      position: absolute;
+      top: 18px;
+      right: 18px;
+      font-size: 0.72rem;
+      font-weight: 800;
+      text-transform: uppercase;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--gold) 20%, transparent);
+      color: var(--gold);
+    }
+    .price { font-size: 2.2rem; font-weight: 900; letter-spacing: -0.03em; }
+    .price small { font-size: 0.95rem; font-weight: 500; color: var(--muted); }
+    .plan ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 9px; font-size: 0.9rem; color: var(--muted); }
+    .plan li::before { content: "✓ "; color: var(--accent); font-weight: 800; }
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 30px 0 44px;
+      color: var(--muted);
+      font-size: 0.88rem;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    @media (max-width: 860px) {
+      .hero, .grid-3, .roi-wrap { grid-template-columns: 1fr; }
+      .hero { padding-top: 44px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <div class="brand"><span class="brand-dot"></span> StayPass</div>
+      <div class="nav-actions">
+        <a class="btn btn-ghost" href="#roi">Calculadora ROI</a>
+        <a class="btn btn-ghost" href="#planes">Planes</a>
+        <button class="btn btn-ghost" id="themeBtn" type="button" aria-label="Cambiar tema">Tema</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div>
+        <div class="pill">Piloto 14 días sin riesgo · Venezuela → LATAM</div>
+        <h1>Tu hotel cobra, abre y controla cada suite <span>en piloto automático.</span></h1>
+        <p>
+          Conciliación instantánea de <strong>Pago Móvil BDV Zero-Click</strong> con tasa BCV automática,
+          llaves <strong>QR rotativas HMAC</strong> compatibles con barreras vehiculares <strong>FAAC</strong>,
+          y tablero de limpieza con <strong>cero exposición financiera</strong>.
+        </p>
+        <div class="hero-cta">
+          <a class="btn btn-primary" href="#roi">Calcular cuánto recupero al mes</a>
+          <a class="btn btn-ghost" href="#planes">Ver planes desde $39/mes</a>
+        </div>
+      </div>
+      <div class="metrics-card" aria-label="Ventajas operativas">
+        <div class="metric">
+          <div class="metric-val green">&lt;45s</div>
+          <div class="metric-label">Check-in autónomo vs 8 min manual</div>
+        </div>
+        <div class="metric">
+          <div class="metric-val">0%</div>
+          <div class="metric-label">Comisión en tus reservas directas</div>
+        </div>
+        <div class="metric">
+          <div class="metric-val cyan">24/7</div>
+          <div class="metric-label">Cobros BDV + tasa BCV sincronizada</div>
+        </div>
+        <div class="metric">
+          <div class="metric-val">100%</div>
+          <div class="metric-label">Privacidad del huésped y caja blindada</div>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Diseñado para la realidad operativa de Venezuela</h2>
+      <p class="sub">No adaptamos un software extranjero: StayPass nació sobre Pago Móvil, tasa BCV diaria, cortes eléctricos y barreras vehiculares FAAC.</p>
+      <div class="grid-3">
+        <div class="card">
+          <h3>Zero-Click Pago Móvil BDV</h3>
+          <p>Céntimos únicos anticolisión bloqueados por 10 min. Cuando llega el push bancario, la habitación se activa y libera el QR en segundos sin revisar captures falsos.</p>
+        </div>
+        <div class="card">
+          <h3>Barreras FAAC y Cerraduras</h3>
+          <p>Contacto seco universal <code>OPEN-A + GND</code> compatible con FAAC 615, B614, 620 y B680H, con ventana de cortesía al salir y respaldo offline.</p>
+        </div>
+        <div class="card">
+          <h3>Cero Fugas y Rol Limpieza</h3>
+          <p>Tu personal de limpieza solo ve habitaciones por acondicionar y entregas de pasaplatos: cero montos USD/Bs, cero accesos financieros y cero datos del cliente.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="roi">
+      <h2>Calculadora de Retorno de Inversión (ROI)</h2>
+      <p class="sub">Ajusta los números reales de tu establecimiento para estimar el impacto mensual conservador de automatizar cobros, rotación y control.</p>
+      <div class="roi-wrap">
+        <div>
+          <div class="field">
+            <label for="rooms">Habitaciones activas <span id="roomsVal">20 hab.</span></label>
+            <input id="rooms" type="range" min="6" max="80" value="20" />
+          </div>
+          <div class="field">
+            <label for="rate">Tarifa promedio por estadía (USD) <span id="rateVal">$18</span></label>
+            <input id="rate" type="range" min="8" max="120" value="18" />
+          </div>
+          <div class="field">
+            <label for="turns">Rotación diaria por habitación <span id="turnsVal">2.0 turnos</span></label>
+            <input id="turns" type="range" min="0.5" max="5" step="0.1" value="2.0" />
+          </div>
+          <div class="field">
+            <label for="leak">Fuga / merma actual estimada (%) <span id="leakVal">6%</span></label>
+            <input id="leak" type="range" min="0" max="15" step="1" value="6" />
+          </div>
+          <div class="field">
+            <label for="lanes">Carriles vehiculares FAAC (Kit HaaS $29/mes) <span id="lanesVal">1 carril</span></label>
+            <input id="lanes" type="range" min="0" max="4" value="1" />
+          </div>
+        </div>
+        <div class="roi-output" aria-live="polite">
+          <div>
+            <div style="font-size:0.85rem;color:var(--muted);font-weight:600;">Ganancia neta mensual estimada</div>
+            <div class="roi-big" id="netGain">$0</div>
+            <div style="font-size:0.88rem;color:var(--gold);margin-top:6px;" id="paybackLine">Se paga solo en -- días · Plan recomendado: --</div>
+          </div>
+          <div class="roi-rows">
+            <div class="roi-row"><span>Facturación mensual estimada</span><strong id="grossOut">$0</strong></div>
+            <div class="roi-row"><span>Fugas recuperadas (control BDV + QR)</span><strong id="leakOut">$0</strong></div>
+            <div class="roi-row"><span>Aumento conservador de rotación (+8%)</span><strong id="rotOut">$0</strong></div>
+            <div class="roi-row"><span>Eficiencia operativa recepción</span><strong id="laborOut">$0</strong></div>
+            <div class="roi-row"><span>Inversión mensual StayPass</span><strong id="costOut">$0</strong></div>
+          </div>
+          <a class="btn btn-primary" id="waCta" href="https://wa.me/584121234567" target="_blank" rel="noopener">Solicitar piloto de 14 días sin riesgo</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="planes">
+      <h2>Planes simples, sin comisiones ocultas</h2>
+      <p class="sub">Empieza hoy en modo sin hardware y añade los kits vehiculares FAAC cuando quieras automatizar tu entrada.</p>
+      <div class="grid-3">
+        <div class="card plan">
+          <h3>Starter Sin Hardware</h3>
+          <div class="price">$39<small>/mes</small></div>
+          <p>Hasta 15 habitaciones · $2.50/hab. extra</p>
+          <ul>
+            <li>PMS web + móvil en tiempo real</li>
+            <li>Conciliación Pago Móvil BDV Zero-Click</li>
+            <li>Check-in por QR rotativo HMAC</li>
+            <li>Rol Limpieza aislado (cero finanzas)</li>
+            <li>0% comisión en reservas directas</li>
+          </ul>
+        </div>
+        <div class="card plan popular">
+          <div class="plan-badge">Más popular</div>
+          <h3>Pro Autónoma</h3>
+          <div class="price">$89<small>/mes</small></div>
+          <p>Hasta 35 habitaciones · $3.50/hab. extra</p>
+          <ul>
+            <li>Todo lo del plan Starter</li>
+            <li>Control de barreras FAAC + Relé IP</li>
+            <li>Room Service anónimo por pasaplatos</li>
+            <li>Alertas ≤15 min + extensión 1 toque</li>
+            <li>Analítica RevPAR y horas pico VET</li>
+          </ul>
+        </div>
+        <div class="card plan">
+          <h3>Enterprise / Cadena</h3>
+          <div class="price">$179<small>/mes</small></div>
+          <p>Hasta 80 habitaciones · Multi-sede</p>
+          <ul>
+            <li>Todo lo del plan Pro Autónoma</li>
+            <li>Tablero consolidado multi-hotel</li>
+            <li>Kit HaaS FAAC financiado ($95 + $29/mes)</li>
+            <li>API abierta, webhooks firmados y SLA</li>
+            <li>Onboarding presencial dedicado</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="container">
+    <div><strong>StayPass</strong> · Infraestructura Autónoma para la Hotelería Moderna</div>
+    <div>Proyecciones ROI son estimaciones ilustrativas basadas en parámetros ingresados.</div>
+  </footer>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    const fmt = n => '$' + Math.round(n).toLocaleString('en-US');
+
+    function recalc() {
+      const rooms = +$('rooms').value;
+      const rate = +$('rate').value;
+      const turns = +$('turns').value;
+      const leakPct = +$('leak').value;
+      const lanes = +$('lanes').value;
+
+      $('roomsVal').textContent = `${rooms} hab.`;
+      $('rateVal').textContent = `$${rate}`;
+      $('turnsVal').textContent = `${turns.toFixed(1)} turnos`;
+      $('leakVal').textContent = `${leakPct}%`;
+      $('lanesVal').textContent = lanes === 1 ? '1 carril' : `${lanes} carriles`;
+
+      const monthlyGross = rooms * turns * 30 * rate;
+      const recovered = monthlyGross * (leakPct / 100);
+      const rotationLift = monthlyGross * 0.08;
+      const labor = Math.max(1, rooms / 20) * 0.5 * 220;
+      const totalBenefit = recovered + rotationLift + labor;
+
+      let planName = 'Starter', base = 39, inc = 15, extra = 2.5;
+      if (rooms > 35) { planName = 'Enterprise'; base = 179; inc = 80; extra = 3.0; }
+      else if (rooms > 15) { planName = 'Pro Autónoma'; base = 89; inc = 35; extra = 3.5; }
+
+      const swCost = base + Math.max(0, rooms - inc) * extra;
+      const cost = swCost + lanes * 29;
+      const net = totalBenefit - cost;
+      const paybackDays = totalBenefit > 0 ? Math.max(1, Math.ceil((cost / totalBenefit) * 30)) : 30;
+
+      $('grossOut').textContent = fmt(monthlyGross);
+      $('leakOut').textContent = fmt(recovered);
+      $('rotOut').textContent = fmt(rotationLift);
+      $('laborOut').textContent = fmt(labor);
+      $('costOut').textContent = fmt(cost) + '/mes';
+      $('netGain').textContent = (net >= 0 ? '+' : '') + fmt(net) + '/mes';
+      $('paybackLine').textContent = `Se paga solo en ${paybackDays} ${paybackDays === 1 ? 'día' : 'días'} · Plan recomendado: ${planName}`;
+
+      const msg = encodeURIComponent(`Hola, quiero activar el piloto de 14 días de StayPass. Tengo ${rooms} habitaciones (tarifa ~$${rate}) y ${lanes} carril(es) FAAC.`);
+      $('waCta').href = `https://wa.me/584121234567?text=${msg}`;
+    }
+
+    ['rooms', 'rate', 'turns', 'leak', 'lanes'].forEach(id => $(id).addEventListener('input', recalc));
+    $('themeBtn').addEventListener('click', () => {
+      const root = document.documentElement;
+      root.setAttribute('data-theme', root.getAttribute('data-theme') === 'light' ? 'dark' : 'light');
+    });
+    recalc();
+  </script>
+</body>
+</html>

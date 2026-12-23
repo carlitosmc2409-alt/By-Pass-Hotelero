@@ -64,11 +64,11 @@ async function expireUnpaidReservations() {
 
   await prisma.$transaction([
     prisma.payment.updateMany({
-      where: { id: { in: paymentIds } },
+      where: { id: { in: paymentIds }, status: 'PENDING' },
       data: { status: 'FAILED' },
     }),
     prisma.reservation.updateMany({
-      where: { id: { in: reservationIds } },
+      where: { id: { in: reservationIds }, status: 'PENDING_PAYMENT' },
       data: { status: 'CANCELLED' },
     }),
   ])
@@ -102,9 +102,9 @@ async function expireReservations() {
   const roomIds = [...new Set(expired.map(r => r.roomId))]
 
   await prisma.$transaction([
-    // Marcar reservas como expiradas
+    // Marcar reservas como expiradas (con guarda de estado para evitar carreras)
     prisma.reservation.updateMany({
-      where: { id: { in: ids } },
+      where: { id: { in: ids }, status: 'ACTIVE' },
       data: { status: 'EXPIRED' },
     }),
     // Desactivar QRs de esas reservas
@@ -114,7 +114,7 @@ async function expireReservations() {
     }),
     // Marcar habitaciones en limpieza tras vencer estadía
     prisma.room.updateMany({
-      where: { id: { in: roomIds } },
+      where: { id: { in: roomIds }, status: 'OCCUPIED' },
       data: { status: 'CLEANING' },
     }),
   ])
@@ -236,4 +236,6 @@ module.exports = {
   expireUnpaidReservations,
   expireReservations,
   autoReleaseCleaningRooms,
+  cleanExpiredOtps,
+  cleanExpiredRefreshTokens,
 }

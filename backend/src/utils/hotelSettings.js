@@ -6,7 +6,7 @@ const DEFAULT_FAAC_CONFIG = {
   contactType: 'NO (OPEN-A + GND)',
   pulseDurationMs: 1000,
   exitGraceMinutes: 15,
-  relayWebhookUrl: 'http://localhost:3090/rpc/pulse',
+  relayWebhookUrl: '',
 }
 
 const DEFAULT_ROOM_SERVICE_MENU = [
@@ -37,7 +37,7 @@ const DEFAULT_ROOM_SERVICE_MENU = [
   {
     id: 'kit-discreto',
     name: 'Kit Íntimo & Cuidado Personal',
-    category: ' BIENESTAR',
+    category: 'BIENESTAR',
     priceUsd: 10,
     description: 'Empaque neutro sellado entregado sin contacto en pasaplatos.',
     available: true,
@@ -87,9 +87,47 @@ function sanitizeStaffList(staff = []) {
   return staff.map(({ pinHash, passwordHash, ...rest }) => rest)
 }
 
+const EXTENSION_PREFIX = 'EXTENSION_OF:'
+const ROOM_SERVICE_PREFIX = 'ROOM_SERVICE_OF:'
+
+function parseRoomServiceNote(notes) {
+  if (!notes || typeof notes !== 'string' || !notes.startsWith(ROOM_SERVICE_PREFIX)) {
+    return null
+  }
+  const rest = notes.slice(ROOM_SERVICE_PREFIX.length)
+  const sepIdx = rest.indexOf('|')
+  if (sepIdx === -1) {
+    return { parentReservationId: rest, items: [], guestNote: '' }
+  }
+  const parentReservationId = rest.slice(0, sepIdx)
+  try {
+    const parsed = JSON.parse(rest.slice(sepIdx + 1))
+    return {
+      parentReservationId,
+      items: Array.isArray(parsed.items) ? parsed.items : [],
+      guestNote: parsed.guestNote || '',
+    }
+  } catch (_) {
+    return { parentReservationId, items: [], guestNote: '' }
+  }
+}
+
+function sanitizeHotelSettingsForOwner(rawSettings) {
+  const norm = normalizeHotelSettings(rawSettings)
+  return {
+    ...norm,
+    cleaningStaff: sanitizeStaffList(norm.cleaningStaff),
+    receptionStaff: sanitizeStaffList(norm.receptionStaff),
+  }
+}
+
 module.exports = {
   DEFAULT_FAAC_CONFIG,
   DEFAULT_ROOM_SERVICE_MENU,
+  EXTENSION_PREFIX,
+  ROOM_SERVICE_PREFIX,
+  parseRoomServiceNote,
   normalizeHotelSettings,
   sanitizeStaffList,
+  sanitizeHotelSettingsForOwner,
 }

@@ -2,6 +2,9 @@ const Fastify = require('fastify')
 const cors = require('@fastify/cors')
 const helmet = require('@fastify/helmet')
 const rateLimit = require('@fastify/rate-limit')
+const { prisma } = require('./database')
+const { safeCompareStrings } = require('../utils/crypto')
+const { handleRunScheduledJobs } = require('../modules/saas/saas.controller')
 const env = require('./env')
 
 async function buildApp() {
@@ -21,15 +24,38 @@ async function buildApp() {
     contentSecurityPolicy: false, // API REST, no sirve HTML
   })
 
+  const defaultProdOrigins = [
+    env.PUBLIC_APP_URL,
+    'https://by-pass-hotelero.vercel.app',
+    'http://localhost:8081',
+    'http://localhost:8082',
+    'http://localhost:8083',
+    'http://127.0.0.1:8081',
+    'http://127.0.0.1:8082',
+    'http://127.0.0.1:8083',
+  ]
+  const allowedOrigins = env.CORS_ORIGINS.length > 0 ? env.CORS_ORIGINS : defaultProdOrigins
+
   await app.register(cors, {
-    origin: true,
+    origin: env.isProd()
+      ? (origin, cb) => {
+          // Permitir clientes nativos (APK móvil, ESP32, curl) que no envían header Origin
+          if (!origin) return cb(null, true)
+          if (allowedOrigins.includes(origin)) {
+            return cb(null, true)
+          }
+          return cb(new Error('Origen CORS no autorizado'), false)
+        }
+      : true,
     credentials: true,
     methods: ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE', 'OPTIONS'],
     allowedHeaders: [
       'Content-Type',
       'Authorization',
       'x-hotel-bridge-token',
+      'x-hotel-iot-token',
       'x-webhook-secret',
+      'x-cron-secret',
     ],
   })
 
@@ -47,7 +73,8 @@ async function buildApp() {
   // ── JWT ───────────────────────────────────────────────────
   await app.register(require('@fastify/jwt'), {
     secret: env.JWT_SECRET,
-    sign: { expiresIn: env.JWT_EXPIRES_IN },
+    sign: { algorithm: 'HS256', expiresIn: env.JWT_EXPIRES_IN },
+    verify: { algorithms: ['HS256'] },
   })
 
   // ── Decorators globales ───────────────────────────────────
@@ -56,7 +83,7 @@ async function buildApp() {
     try {
       await request.jwtVerify()
     } catch (err) {
-      reply.status(401).send({
+      return reply.status(401).send({
         statusCode: 401,
         error: 'Unauthorized',
         message: 'Token inválido o expirado',
@@ -67,7 +94,7 @@ async function buildApp() {
   // Verifica que el usuario autenticado sea propietario
   app.decorate('authorizeOwner', async function (request, reply) {
     if (request.user?.role !== 'OWNER') {
-      reply.status(403).send({
+      return reply.status(403).send({
         statusCode: 403,
         error: 'Forbidden',
         message: 'Acceso solo para propietarios',
@@ -78,7 +105,7 @@ async function buildApp() {
   // Verifica que el usuario sea personal operativo (CLEANING) o propietario (OWNER)
   app.decorate('authorizeCleaningOrOwner', async function (request, reply) {
     if (request.user?.role !== 'OWNER' && request.user?.role !== 'CLEANING') {
-      reply.status(403).send({
+      return reply.status(403).send({
         statusCode: 403,
         error: 'Forbidden',
         message: 'Acceso solo para personal operativo o propietario',
@@ -89,7 +116,7 @@ async function buildApp() {
   // Verifica que el usuario sea recepcionista (RECEPTIONIST) o propietario (OWNER)
   app.decorate('authorizeReceptionistOrOwner', async function (request, reply) {
     if (request.user?.role !== 'OWNER' && request.user?.role !== 'RECEPTIONIST') {
-      reply.status(403).send({
+      return reply.status(403).send({
         statusCode: 403,
         error: 'Forbidden',
         message: 'Acceso solo para recepción o propietario',
@@ -100,7 +127,7 @@ async function buildApp() {
   // Verifica que el usuario sea cualquier personal (OWNER, RECEPTIONIST, CLEANING)
   app.decorate('authorizeStaffOrOwner', async function (request, reply) {
     if (!['OWNER', 'RECEPTIONIST', 'CLEANING'].includes(request.user?.role)) {
-      reply.status(403).send({
+      return reply.status(403).send({
         statusCode: 403,
         error: 'Forbidden',
         message: 'Acceso restringido a personal autorizado del hotel',
@@ -111,7 +138,7 @@ async function buildApp() {
   // Verifica que el usuario autenticado sea huésped
   app.decorate('authorizeGuest', async function (request, reply) {
     if (request.user?.role !== 'GUEST') {
-      reply.status(403).send({
+      return reply.status(403).send({
         statusCode: 403,
         error: 'Forbidden',
         message: 'Acceso solo para huéspedes',
@@ -119,12 +146,39 @@ async function buildApp() {
     }
   })
 
-  // ── Health check ──────────────────────────────────────────
+  // ── Health checks ─────────────────────────────────────────
   app.get('/health', async () => ({
     status: 'ok',
+    service: 'staypass-api',
     timestamp: new Date().toISOString(),
-    env: env.NODE_ENV,
   }))
+
+  app.get('/health/ready', async (_request, reply) => {
+    const started = Date.now()
+    try {
+      await Promise.race([
+        prisma.$queryRaw`SELECT 1 AS ok`,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('DB ping timeout')), 3000)
+        ),
+      ])
+      return reply.send({
+        status: 'ready',
+        database: 'ok',
+        latencyMs: Date.now() - started,
+        timestamp: new Date().toISOString(),
+        env: env.NODE_ENV,
+      })
+    } catch (err) {
+      return reply.status(503).send({
+        status: 'degraded',
+        database: 'unreachable',
+        latencyMs: Date.now() - started,
+        message: env.isProd() ? 'Base de datos no disponible temporalmente' : err.message,
+        timestamp: new Date().toISOString(),
+      })
+    }
+  })
 
   // ── Rutas ─────────────────────────────────────────────────
   const prefix = env.API_PREFIX
@@ -138,6 +192,25 @@ async function buildApp() {
   app.register(require('../modules/events/events.routes'), { prefix: `${prefix}/events` })
   app.register(require('../modules/integrations/integrations.routes'), { prefix: `${prefix}/integrations` })
   app.register(require('../modules/reviews/reviews.routes'), { prefix: `${prefix}/reviews` })
+  app.register(require('../modules/saas/saas.routes'), { prefix: `${prefix}/saas` })
+
+  // ── Disparador de cron para entornos serverless (Vercel / QStash / Actions) ──
+  app.post(`${prefix}/internal/cron`, async (request, reply) => {
+    const authHeader = request.headers.authorization || ''
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : ''
+    const provided = String(request.headers['x-cron-secret'] || bearer || '')
+    const expected = env.isProd()
+      ? env.CRON_SECRET
+      : (env.CRON_SECRET || env.PAGO_MOVIL_WEBHOOK_SECRET || '')
+    if (!expected || !safeCompareStrings(provided, expected)) {
+      return reply.status(401).send({
+        statusCode: 401,
+        error: 'Unauthorized',
+        message: 'Credencial de cron inválida',
+      })
+    }
+    return handleRunScheduledJobs(request, reply)
+  })
 
   // ── Error handler global ──────────────────────────────────
   app.setErrorHandler((error, request, reply) => {

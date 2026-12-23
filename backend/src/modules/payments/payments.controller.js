@@ -1,6 +1,6 @@
 const { prisma } = require('../../config/database')
 const env = require('../../config/env')
-const { validateHotelBridgeToken } = require('../../utils/crypto')
+const { validateHotelBridgeToken, safeCompareStrings } = require('../../utils/crypto')
 const {
   normalizeRef,
   activateApprovedPaymentInTx,
@@ -69,21 +69,30 @@ async function handleSubmitProof(request, reply) {
     })
   }
 
-  await prisma.$transaction([
-    prisma.payment.update({
-      where: { id: payment.id },
-      data: {
-        gatewayRef,
-        reportedAt: new Date(),
-        status: 'PENDING_REVIEW',
-        metadata: { notes: notes || null, submittedAt: new Date() },
-      },
-    }),
-    prisma.reservation.update({
-      where: { id: payment.reservationId },
-      data: { status: 'PAYMENT_PENDING_REVIEW' },
-    }),
-  ])
+  try {
+    await prisma.$transaction([
+      prisma.payment.update({
+        where: { id: payment.id },
+        data: {
+          gatewayRef,
+          reportedAt: new Date(),
+          status: 'PENDING_REVIEW',
+          metadata: { notes: notes || null, submittedAt: new Date() },
+        },
+      }),
+      prisma.reservation.update({
+        where: { id: payment.reservationId },
+        data: { status: 'PAYMENT_PENDING_REVIEW' },
+      }),
+    ])
+  } catch (err) {
+    if (err?.code === 'P2002') {
+      return reply.status(409).send({
+        message: 'Esta referencia bancaria ya fue utilizada en otro pago',
+      })
+    }
+    throw err
+  }
 
   // Si estamos en modo automático (simulated o bdv_notification), intentar conciliar al instante
   if (env.PAYMENT_MODE !== 'manual' && payment.gateway === 'PAGO_MOVIL') {
@@ -135,7 +144,7 @@ async function handleBdvNotificationWebhook(request, reply) {
     ? request.body.hotelId
     : null
 
-  const secretValid = Boolean(secret && secret === env.PAGO_MOVIL_WEBHOOK_SECRET)
+  const secretValid = safeCompareStrings(String(secret || ''), String(env.PAGO_MOVIL_WEBHOOK_SECRET || ''))
   const bridgeValid = Boolean(rawHotelId && bridgeToken && validateHotelBridgeToken(rawHotelId, bridgeToken))
 
   if (!secretValid && !bridgeValid) {
@@ -147,13 +156,19 @@ async function handleBdvNotificationWebhook(request, reply) {
   }
 
   const data = bdvNotificationSchema.parse(request.body)
+  if (env.isProd() && data.source === 'SIMULATED') {
+    return reply.status(403).send({
+      statusCode: 403,
+      error: 'Forbidden',
+      message: 'Eventos SIMULATED no están permitidos en producción',
+    })
+  }
   const { bankEvent, reconciliation, usedAiFallback } = await recordBankEvent(data)
 
   return reply.status(201).send({
     bankEventId: bankEvent.id,
     amountVes: Number(bankEvent.amountVes),
     reference: bankEvent.reference,
-    payerPhone: bankEvent.payerPhone,
     usedAiFallback,
     reconciliation,
   })
@@ -176,7 +191,10 @@ async function handleConfirmPayment(request, reply) {
 
   if (!payment) return reply.status(404).send({ message: 'Pago no encontrado' })
 
-  if (payment.reservation.room.hotel.ownerId !== request.user.id) {
+  const hotel = payment.reservation.room.hotel
+  const isOwner = request.user.role === 'OWNER' && hotel.ownerId === request.user.id
+  const isReceptionist = request.user.role === 'RECEPTIONIST' && request.user.hotelId === hotel.id
+  if (!isOwner && !isReceptionist) {
     return reply.status(403).send({ message: 'Sin permiso para confirmar este pago' })
   }
 
@@ -199,11 +217,12 @@ async function handleConfirmPayment(request, reply) {
     }
   }
 
+  const actorRole = request.user.role === 'RECEPTIONIST' ? 'receptionist' : 'owner'
   const activation = await prisma.$transaction(async (tx) =>
     activateApprovedPaymentInTx(tx, {
       payment,
       reservation: payment.reservation,
-      confirmedBy: `manual:owner:${request.user.id}`,
+      confirmedBy: `manual:${actorRole}:${request.user.id}`,
       manualData: { gatewayRef, gateway, notes, reason },
     })
   )
@@ -240,20 +259,36 @@ async function handleRejectPayment(request, reply) {
   })
 
   if (!payment) return reply.status(404).send({ message: 'Pago no encontrado' })
-  if (payment.reservation.room.hotel.ownerId !== request.user.id) {
+  const hotel = payment.reservation.room.hotel
+  const isOwner = request.user.role === 'OWNER' && hotel.ownerId === request.user.id
+  const isReceptionist = request.user.role === 'RECEPTIONIST' && request.user.hotelId === hotel.id
+  if (!isOwner && !isReceptionist) {
     return reply.status(403).send({ message: 'Sin permiso' })
   }
 
-  await prisma.$transaction([
-    prisma.payment.update({
-      where: { id: payment.id },
+  if (!['PENDING', 'PENDING_REVIEW'].includes(payment.status)) {
+    return reply.status(400).send({ message: 'No se puede rechazar un pago ya procesado o aprobado' })
+  }
+
+  const rejected = await prisma.$transaction(async (tx) => {
+    const upd = await tx.payment.updateMany({
+      where: {
+        id: payment.id,
+        status: { in: ['PENDING', 'PENDING_REVIEW'] },
+      },
       data: { status: 'FAILED' },
-    }),
-    prisma.reservation.update({
+    })
+    if (upd.count !== 1) return false
+    await tx.reservation.update({
       where: { id: payment.reservationId },
       data: { status: 'CANCELLED' },
-    }),
-  ])
+    })
+    return true
+  })
+
+  if (!rejected) {
+    return reply.status(409).send({ message: 'El pago ya fue procesado concurrentemente' })
+  }
 
   return reply.send({ message: 'Pago rechazado y reserva cancelada.' })
 }
@@ -263,7 +298,9 @@ async function handleListPending(request, reply) {
   const { hotelId } = request.params
   const hotel = await prisma.hotel.findUnique({ where: { id: hotelId } })
 
-  if (!hotel || hotel.ownerId !== request.user.id) {
+  const isOwner = request.user.role === 'OWNER' && hotel?.ownerId === request.user.id
+  const isReceptionist = request.user.role === 'RECEPTIONIST' && request.user.hotelId === hotel?.id
+  if (!hotel || (!isOwner && !isReceptionist)) {
     return reply.status(403).send({ message: 'Sin acceso' })
   }
 
@@ -328,7 +365,9 @@ async function handleGetBdvBridgeStatus(request, reply) {
   const { hotelId } = request.params
   const hotel = await prisma.hotel.findUnique({ where: { id: hotelId }, select: { ownerId: true } })
 
-  if (!hotel || hotel.ownerId !== request.user.id) {
+  const isOwner = request.user.role === 'OWNER' && hotel?.ownerId === request.user.id
+  const isReceptionist = request.user.role === 'RECEPTIONIST' && request.user.hotelId === hotel?.id
+  if (!hotel || (!isOwner && !isReceptionist)) {
     return reply.status(403).send({ message: 'Sin acceso' })
   }
 

@@ -311,6 +311,7 @@ async function loginCleaningStaff({ hotelCode, alias, pin }, app) {
         : {}),
     },
     select: { id: true, name: true, slug: true, settings: true },
+    take: cleanCode ? 10 : 25,
   })
 
   for (const hotel of hotels) {
@@ -374,6 +375,7 @@ async function loginReceptionist({ hotelCode, username, password }, app) {
         : {}),
     },
     select: { id: true, name: true, slug: true, settings: true },
+    take: cleanCode ? 10 : 25,
   })
 
   for (const hotel of hotels) {
@@ -456,14 +458,28 @@ async function refreshAccessToken(rawRefreshToken, app) {
     throw error
   }
 
-  // Determinar tipo de usuario
+  // Determinar tipo de usuario y validar que siga activo
   let payload
   if (record.guestId) {
     const guest = await prisma.guest.findUnique({ where: { id: record.guestId } })
+    if (!guest || !guest.isActive) {
+      const error = new Error('Cuenta no disponible o desactivada')
+      error.statusCode = 401
+      throw error
+    }
     payload = { id: guest.id, role: 'GUEST', fullName: guest.fullName }
   } else if (record.ownerId) {
     const owner = await prisma.owner.findUnique({ where: { id: record.ownerId } })
+    if (!owner || !owner.isActive) {
+      const error = new Error('Cuenta de propietario no disponible o desactivada')
+      error.statusCode = 401
+      throw error
+    }
     payload = { id: owner.id, role: 'OWNER', fullName: owner.fullName }
+  } else {
+    const error = new Error('Refresh token sin cuenta asociada')
+    error.statusCode = 401
+    throw error
   }
 
   const accessToken = app.jwt.sign(payload)
@@ -543,7 +559,7 @@ async function requestPasswordReset(email) {
   await prisma.otpCode.create({
     data: {
       phone: email,
-      code: rawCode,
+      code: '', // nunca persistir el código en claro en BD
       codeHash,
       purpose: 'PASSWORD_RESET',
       expiresAt,
@@ -554,7 +570,7 @@ async function requestPasswordReset(email) {
     to: owner.email,
     name: owner.fullName,
     code: rawCode,
-    resetUrl: `https://by-pass-hotelero.vercel.app/reset-password?email=${encodeURIComponent(owner.email)}&code=${rawCode}`,
+    resetUrl: `${env.PUBLIC_APP_URL}/reset-password?email=${encodeURIComponent(owner.email)}&code=${rawCode}`,
   })
 
   return { message: 'Si el correo está registrado, recibirás un enlace de recuperación en breve.' }
@@ -589,9 +605,17 @@ async function resetPassword(email, code, newPassword) {
 
   const passwordHash = await bcrypt.hash(newPassword, env.BCRYPT_ROUNDS)
 
-  await prisma.owner.update({
-    where: { email },
-    data: { passwordHash },
+  await prisma.$transaction(async (tx) => {
+    const updatedOwner = await tx.owner.update({
+      where: { email },
+      data: { passwordHash },
+      select: { id: true },
+    })
+    // Revocar todos los refresh tokens activos al cambiar contraseña
+    await tx.refreshToken.updateMany({
+      where: { ownerId: updatedOwner.id, revokedAt: null },
+      data: { revokedAt: new Date() },
+    })
   })
 
   return { message: 'Contraseña actualizada exitosamente. Ya puedes iniciar sesión.' }

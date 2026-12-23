@@ -2,35 +2,15 @@ const { prisma } = require('../../config/database')
 const env = require('../../config/env')
 const { getRate, round2 } = require('../../utils/rates')
 const { expireUnpaidReservations } = require('../../utils/cron')
-const { normalizeHotelSettings } = require('../../utils/hotelSettings')
+const {
+  normalizeHotelSettings,
+  EXTENSION_PREFIX,
+  ROOM_SERVICE_PREFIX,
+  parseRoomServiceNote,
+} = require('../../utils/hotelSettings')
 const { emitRealtimeEvent } = require('../../utils/eventBus')
 const { z } = require('zod')
 const dayjs = require('dayjs')
-
-const EXTENSION_PREFIX = 'EXTENSION_OF:'
-const ROOM_SERVICE_PREFIX = 'ROOM_SERVICE_OF:'
-
-function parseRoomServiceNote(notes) {
-  if (!notes || typeof notes !== 'string' || !notes.startsWith(ROOM_SERVICE_PREFIX)) {
-    return null
-  }
-  const rest = notes.slice(ROOM_SERVICE_PREFIX.length)
-  const sepIdx = rest.indexOf('|')
-  if (sepIdx === -1) {
-    return { parentReservationId: rest, items: [], guestNote: '' }
-  }
-  const parentReservationId = rest.slice(0, sepIdx)
-  try {
-    const parsed = JSON.parse(rest.slice(sepIdx + 1))
-    return {
-      parentReservationId,
-      items: Array.isArray(parsed.items) ? parsed.items : [],
-      guestNote: parsed.guestNote || '',
-    }
-  } catch (_) {
-    return { parentReservationId, items: [], guestNote: '' }
-  }
-}
 
 const createReservationSchema = z.object({
   roomId: z.string().uuid(),
@@ -96,13 +76,17 @@ async function handleCreate(request, reply) {
   await expireUnpaidReservations()
 
   const checkInDate = dayjs(checkIn)
+  const now = dayjs()
+  if (checkInDate.isBefore(now.subtract(10, 'minute')) || checkInDate.isAfter(now.add(90, 'day'))) {
+    return reply.status(400).send({ message: 'La fecha de check-in debe estar entre ahora y los próximos 90 días' })
+  }
   const checkOutDate = checkInDate.add(durationHours, 'hour')
 
   const room = await prisma.room.findUnique({
     where: { id: roomId },
-    include: { hotel: { select: { id: true, name: true, paymentInfo: true } } },
+    include: { hotel: { select: { id: true, name: true, status: true, paymentInfo: true } } },
   })
-  if (!room || room.status !== 'AVAILABLE') {
+  if (!room || room.status !== 'AVAILABLE' || room.hotel.status !== 'ACTIVE') {
     return reply.status(409).send({ message: 'Habitación no disponible' })
   }
 
@@ -116,10 +100,10 @@ async function handleCreate(request, reply) {
   const expiresAt = dayjs().add(env.PAYMENT_HOLD_MINUTES, 'minute').toDate()
 
   const result = await prisma.$transaction(async (tx) => {
-    // Bloqueo pesimista a nivel de fila en PostgreSQL para evitar carreras de reserva simultáneas
-    try {
-      await tx.$executeRaw`SELECT id FROM rooms WHERE id = ${roomId}::uuid FOR UPDATE`
-    } catch (_) {}
+    // Lock a nivel de hotel (advisory xact lock) para serializar asignación de céntimos únicos Zero-Click
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${room.hotel.id}))`
+    // Bloqueo pesimista a nivel de fila en PostgreSQL (rooms.id es TEXT, no UUID)
+    await tx.$executeRaw`SELECT id FROM rooms WHERE id = ${roomId}::text FOR UPDATE`
 
     const currentRoom = await tx.room.findUnique({
       where: { id: roomId },
@@ -254,10 +238,9 @@ async function handleExtend(request, reply) {
   const expiresAt = dayjs().add(env.PAYMENT_HOLD_MINUTES, 'minute').toDate()
 
   const result = await prisma.$transaction(async (tx) => {
-    // Bloqueo pesimista a nivel de fila para evitar extensiones o reservas concurrentes solapadas
-    try {
-      await tx.$executeRaw`SELECT id FROM rooms WHERE id = ${room.id}::uuid FOR UPDATE`
-    } catch (_) {}
+    // Lock a nivel de hotel + fila de habitación (rooms.id es TEXT, no UUID)
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${room.hotel.id}))`
+    await tx.$executeRaw`SELECT id FROM rooms WHERE id = ${room.id}::text FOR UPDATE`
 
     // Verificación atómica de solapamiento dentro de la transacción
     const conflict = await tx.reservation.findFirst({
@@ -459,9 +442,17 @@ async function handleCreateRoomServiceOrder(request, reply) {
 async function handleListRoomServiceOrders(request, reply) {
   const parent = await prisma.reservation.findUnique({
     where: { id: request.params.id },
+    include: {
+      room: { include: { hotel: { select: { id: true, ownerId: true } } } },
+    },
   })
   if (!parent) return reply.status(404).send({ message: 'Reserva no encontrada' })
-  if (parent.guestId !== request.user.id && request.user.role !== 'OWNER') {
+
+  const isGuest = parent.guestId === request.user.id
+  const isOwner = request.user.role === 'OWNER' && parent.room.hotel.ownerId === request.user.id
+  const isReceptionist =
+    request.user.role === 'RECEPTIONIST' && request.user.hotelId === parent.room.hotel.id
+  if (!isGuest && !isOwner && !isReceptionist) {
     return reply.status(403).send({ message: 'Acceso denegado' })
   }
 
@@ -641,7 +632,20 @@ async function handleGetOne(request, reply) {
   const reservation = await prisma.reservation.findUnique({
     where: { id: request.params.id },
     include: {
-      room: { include: { hotel: true } },
+      room: {
+        include: {
+          hotel: {
+            select: {
+              id: true,
+              ownerId: true,
+              name: true,
+              city: true,
+              address: true,
+              paymentInfo: true,
+            },
+          },
+        },
+      },
       payment: true,
       accessToken: { select: { validFrom: true, validUntil: true, isActive: true } },
     },
@@ -650,9 +654,12 @@ async function handleGetOne(request, reply) {
   if (!reservation) return reply.status(404).send({ message: 'Reserva no encontrada' })
 
   const isGuest = reservation.guestId === request.user.id
-  const isOwner = request.user.role === 'OWNER'
+  const isOwner =
+    request.user.role === 'OWNER' && reservation.room.hotel.ownerId === request.user.id
+  const isReceptionist =
+    request.user.role === 'RECEPTIONIST' && request.user.hotelId === reservation.room.hotel.id
 
-  if (!isGuest && !isOwner) {
+  if (!isGuest && !isOwner && !isReceptionist) {
     return reply.status(403).send({ message: 'Acceso denegado' })
   }
 
@@ -671,12 +678,15 @@ async function handleGetOne(request, reply) {
   })
 }
 
-// GET /api/v1/reservations/hotel/:hotelId  — para el propietario
+// GET /api/v1/reservations/hotel/:hotelId  — para el propietario o recepcionista de ese hotel
 async function handleListByHotel(request, reply) {
   const { hotelId } = request.params
   const hotel = await prisma.hotel.findUnique({ where: { id: hotelId } })
 
-  if (!hotel || hotel.ownerId !== request.user.id) {
+  const isOwner = request.user.role === 'OWNER' && hotel?.ownerId === request.user.id
+  const isReceptionist =
+    request.user.role === 'RECEPTIONIST' && request.user.hotelId === hotel?.id
+  if (!hotel || (!isOwner && !isReceptionist)) {
     return reply.status(403).send({ message: 'Sin acceso a este hotel' })
   }
 

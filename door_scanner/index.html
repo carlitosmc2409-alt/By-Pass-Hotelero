@@ -418,10 +418,19 @@
     let scanLoopActive = false;
     let currentHotelId = null;
     let sseSource = null;
+    let sharedAudioCtx = null;
 
     function playTone(granted) {
       try {
-        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+          sharedAudioCtx = new AudioCtx();
+        }
+        if (sharedAudioCtx.state === 'suspended') {
+          sharedAudioCtx.resume().catch(() => {});
+        }
+        const ctx = sharedAudioCtx;
         const now = ctx.currentTime;
         if (granted) {
           [880, 1318.5].forEach((freq, idx) => {
@@ -455,13 +464,25 @@
       const list = document.getElementById('logList');
       const div = document.createElement('div');
       div.className = 'log-item ' + (ok ? 'ok' : 'err');
-      const time = new Date().toLocaleTimeString();
-      div.innerHTML = `<span><strong>[${deviceId}]</strong> ${text}</span><span style="color: var(--muted); white-space: nowrap;">${time}</span>`;
+      const left = document.createElement('span');
+      const strong = document.createElement('strong');
+      strong.textContent = `[${String(deviceId || '')}] `;
+      left.appendChild(strong);
+      left.appendChild(document.createTextNode(String(text || '')));
+      const right = document.createElement('span');
+      right.style.color = 'var(--muted)';
+      right.style.whiteSpace = 'nowrap';
+      right.textContent = new Date().toLocaleTimeString();
+      div.appendChild(left);
+      div.appendChild(right);
       list.prepend(div);
+      while (list.children.length > 80) {
+        list.removeChild(list.lastChild);
+      }
     }
 
     function clearLog() {
-      document.getElementById('logList').innerHTML = '';
+      document.getElementById('logList').textContent = '';
     }
 
     function connectKioskSse(hotelId) {
@@ -474,14 +495,14 @@
       const pill = document.getElementById('sseStatus');
       try {
         sseSource = new EventSource(`${base}/events/stream?hotelId=${encodeURIComponent(hotelId)}&scope=kiosk`);
+        sseSource.addEventListener('connected', () => {
+          pill.textContent = '● SSE KIOSCO EN VIVO';
+        });
         sseSource.onmessage = (ev) => {
           try {
-            const payload = JSON.parse(ev.data);
-            if (payload.type === 'CONNECTED') {
-              pill.textContent = '● SSE KIOSCO EN VIVO';
-              return;
-            }
-            if (payload.type === 'FAAC_BARRIER_PULSE') {
+            const msg = JSON.parse(ev.data);
+            const payload = msg.payload || msg;
+            if (msg.type === 'FAAC_BARRIER_PULSE') {
               const dirLabel = payload.direction === 'EXIT' ? 'SALIDA' : 'ENTRADA';
               playTone(true);
               renderTerminalState({
@@ -496,7 +517,7 @@
                 pulseMs: payload.pulseDurationMs || 1000,
               });
               appendLog(true, `Pulso FAAC ${dirLabel} (${payload.triggeredBy || 'SSE'})`, payload.deviceId || 'FAAC');
-            } else if (payload.type === 'DOOR_UNLOCK_PULSE') {
+            } else if (msg.type === 'DOOR_UNLOCK_PULSE') {
               appendLog(true, `Cerradura Suite ${payload.roomName} abierta`, payload.deviceId || 'LOCK');
             }
           } catch (_) {}
@@ -525,10 +546,15 @@
 
         const select = document.getElementById('deviceSelect');
         const current = select.value;
-        select.innerHTML = `
-          <option value="${entryId}">🚗 Barrera Vehicular FAAC Entrada · ${detail.name} (${entryId})</option>
-          <option value="${exitId}">🚙 Barrera Vehicular FAAC Salida +15m Gracia (${exitId})</option>
-        `;
+        select.textContent = '';
+        const entryOpt = document.createElement('option');
+        entryOpt.value = entryId;
+        entryOpt.textContent = `🚗 Barrera Vehicular FAAC Entrada · ${detail.name} (${entryId})`;
+        const exitOpt = document.createElement('option');
+        exitOpt.value = exitId;
+        exitOpt.textContent = `🚙 Barrera Vehicular FAAC Salida +15m Gracia (${exitId})`;
+        select.appendChild(entryOpt);
+        select.appendChild(exitOpt);
         (detail.rooms || []).forEach(r => {
           const lockId = 'lock-' + String(r.name).trim().toLowerCase().replace(/\s+/g, '-');
           const opt = document.createElement('option');
@@ -599,7 +625,13 @@
 
       stTitle.textContent = title;
       stMsg.textContent = message;
-      meta.innerHTML = pills.map(p => `<span class="pill">${p}</span>`).join('');
+      meta.textContent = '';
+      pills.forEach(p => {
+        const span = document.createElement('span');
+        span.className = 'pill';
+        span.textContent = String(p);
+        meta.appendChild(span);
+      });
     }
 
     async function validateRawToken(rawToken) {
@@ -770,7 +802,7 @@
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
       const now = Date.now();
-      if (now - hidLastKeyTime > 85) {
+      if (now - hidLastKeyTime > 120) {
         hidBuffer = '';
       }
       hidLastKeyTime = now;
@@ -794,7 +826,14 @@
         return;
       }
 
-      if (ev.key && ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      if (
+        hidBuffer.length < 256 &&
+        ev.key &&
+        ev.key.length === 1 &&
+        !ev.ctrlKey &&
+        !ev.metaKey &&
+        !ev.altKey
+      ) {
         hidBuffer += ev.key;
       }
     });

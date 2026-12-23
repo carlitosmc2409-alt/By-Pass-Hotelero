@@ -1,10 +1,23 @@
 const { prisma } = require('../../config/database')
 const env = require('../../config/env')
-const { generateHotelBridgeToken, generateHotelIotToken } = require('../../utils/crypto')
+const {
+  generateHotelBridgeToken,
+  generateHotelIotToken,
+  generateHotelIcalToken,
+} = require('../../utils/crypto')
 const { listHotelDevices } = require('../../utils/iotRegistry')
 const { getRate } = require('../../utils/rates')
-const { normalizeHotelSettings, sanitizeStaffList } = require('../../utils/hotelSettings')
-const { parseRoomServiceNote, ROOM_SERVICE_PREFIX } = require('../reservations/reservations.controller')
+const { getVenezuelaStartOfDay, getVenezuelaStartOfMonth } = require('../../utils/timezone')
+const { validateRelayWebhookUrl } = require('../../utils/urlGuard')
+const { maskTail } = require('../../utils/fieldCrypto')
+const {
+  normalizeHotelSettings,
+  sanitizeStaffList,
+  sanitizeHotelSettingsForOwner,
+  EXTENSION_PREFIX,
+  ROOM_SERVICE_PREFIX,
+  parseRoomServiceNote,
+} = require('../../utils/hotelSettings')
 const { computeHotelReviewsData } = require('../reviews/reviews.controller')
 const bcrypt = require('bcryptjs')
 const { v4: uuidv4 } = require('uuid')
@@ -87,7 +100,9 @@ async function handleCreate(request, reply) {
 
 // GET /api/v1/hotels  — lista pública de hoteles activos (para app del huésped, incluye rooms sin N+1)
 async function handleListPublic(request, reply) {
-  const { city, page = 1, limit = 20 } = request.query
+  const { city } = request.query
+  const page = Math.max(1, parseInt(request.query.page, 10) || 1)
+  const limit = Math.min(50, Math.max(1, parseInt(request.query.limit, 10) || 20))
   const skip = (page - 1) * limit
 
   const where = {
@@ -224,7 +239,7 @@ async function handleGetMenu(request, reply) {
   })
 }
 
-// GET /api/v1/hotels/my  — hoteles del propietario autenticado
+// GET /api/v1/hotels/my  — hoteles del propietario autenticado (sin hashes de staff)
 async function handleListOwner(request, reply) {
   const hotels = await prisma.hotel.findMany({
     where: { ownerId: request.user.id },
@@ -233,7 +248,10 @@ async function handleListOwner(request, reply) {
     },
     orderBy: { createdAt: 'desc' },
   })
-  return reply.send(hotels)
+  return reply.send(hotels.map(h => ({
+    ...h,
+    settings: sanitizeHotelSettingsForOwner(h.settings),
+  })))
 }
 
 // PUT /api/v1/hotels/:id
@@ -249,7 +267,10 @@ async function handleUpdate(request, reply) {
     where: { id: request.params.id },
     data,
   })
-  return reply.send(updated)
+  return reply.send({
+    ...updated,
+    settings: sanitizeHotelSettingsForOwner(updated.settings),
+  })
 }
 
 // PUT /api/v1/hotels/:id/operations  — actualiza Barreras FAAC y/o Menú Room Service
@@ -259,6 +280,18 @@ async function handleUpdateOperations(request, reply) {
 
   if (!hotel || hotel.ownerId !== request.user.id) {
     return reply.status(403).send({ message: 'Sin acceso a este hotel' })
+  }
+
+  if (data.faac?.relayWebhookUrl && data.faac.relayWebhookUrl.trim()) {
+    const check = await validateRelayWebhookUrl(data.faac.relayWebhookUrl.trim())
+    if (!check.ok) {
+      return reply.status(400).send({
+        statusCode: 400,
+        error: 'Invalid Relay URL',
+        message: check.reason,
+      })
+    }
+    data.faac.relayWebhookUrl = check.url
   }
 
   const current = normalizeHotelSettings(hotel.settings)
@@ -678,8 +711,8 @@ async function handleOwnerDashboard(request, reply) {
   }
 
   const now = new Date()
-  const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate())
-  const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1)
+  const startOfDay = getVenezuelaStartOfDay(now)
+  const startOfMonth = getVenezuelaStartOfMonth(now)
 
   const [
     approvedToday,
@@ -820,6 +853,8 @@ async function handleOwnerDashboard(request, reply) {
       paymentInfo: hotel.paymentInfo,
       bdvBridgeToken: generateHotelBridgeToken(hotel.id),
       iotHardwareToken: generateHotelIotToken(hotel.id),
+      icalFeedToken: generateHotelIcalToken(hotel.id),
+      icalFeedUrl: `${env.PUBLIC_APP_URL}${env.API_PREFIX}/integrations/ical/${hotel.id}.ics?key=${generateHotelIcalToken(hotel.id)}`,
       currentExchangeRate,
       faac: normSettings.faac,
       roomServiceMenu: normSettings.roomServiceMenu,
@@ -855,14 +890,21 @@ async function handleOwnerDashboard(request, reply) {
       createdAt: l.createdAt,
     })),
     recentBankEvents: recentBankEvents.map(ev => ({
-      ...ev,
+      id: ev.id,
+      hotelId: ev.hotelId,
+      source: ev.source,
       amountVes: Number(ev.amountVes),
+      reference: ev.reference,
+      payerPhoneMasked: ev.payerPhone ? maskTail(ev.payerPhone, 4) : null,
+      payerBank: ev.payerBank || null,
+      receivedAt: ev.receivedAt,
+      matchedPaymentId: ev.matchedPaymentId,
     })),
     recentReservations: recentReservations.map(({ notes, ...res }) => ({
       ...res,
       kind: notes?.startsWith(ROOM_SERVICE_PREFIX)
         ? 'ROOM_SERVICE'
-        : notes?.startsWith('EXTENSION_OF:')
+        : notes?.startsWith(EXTENSION_PREFIX)
           ? 'EXTENSION'
           : 'STAY',
       totalAmount: Number(res.totalAmount),

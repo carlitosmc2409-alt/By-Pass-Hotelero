@@ -64,10 +64,35 @@ class _OwnerPanelAppState extends State<OwnerPanelApp> {
                       api: _api,
                       onLogout: _handleLogout,
                     )
-                  : OwnerDashboardScreen(
-                      api: _api,
-                      onLogout: _handleLogout,
-                    ),
+                  : _api.role == 'RECEPTIONIST'
+                      ? Scaffold(
+                          body: Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(Icons.support_agent_rounded, size: 48),
+                                  const SizedBox(height: 12),
+                                  const Text(
+                                    'El panel de Recepción está disponible en la app StayPass Móvil.',
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                                  ),
+                                  const SizedBox(height: 16),
+                                  ElevatedButton(
+                                    onPressed: _handleLogout,
+                                    child: const Text('Cerrar sesión'),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        )
+                      : OwnerDashboardScreen(
+                          api: _api,
+                          onLogout: _handleLogout,
+                        ),
         );
       },
     );

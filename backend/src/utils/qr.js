@@ -1,5 +1,7 @@
 const QRCode = require('qrcode')
 const { generateQrToken, generateHotelIotToken } = require('./crypto')
+const { validateRelayWebhookUrl } = require('./urlGuard')
+const env = require('../config/env')
 const dayjs = require('dayjs')
 const { prisma } = require('../config/database')
 const { normalizeHotelSettings } = require('./hotelSettings')
@@ -19,11 +21,21 @@ async function pingFaacRelayWebhook({
   const webhookUrl = typeof faacConfig?.relayWebhookUrl === 'string'
     ? faacConfig.relayWebhookUrl.trim()
     : ''
-  if (!/^https?:\/\//i.test(webhookUrl)) {
+  if (!webhookUrl) {
     return {
       configured: false,
       reachable: false,
       message: 'No hay una URL de Relé IP (relayWebhookUrl) configurada aún.',
+    }
+  }
+
+  const check = await validateRelayWebhookUrl(webhookUrl)
+  if (!check.ok) {
+    return {
+      configured: true,
+      reachable: false,
+      blockedByPolicy: true,
+      message: check.reason,
     }
   }
 
@@ -43,8 +55,9 @@ async function pingFaacRelayWebhook({
 
   const started = Date.now()
   try {
-    const res = await fetch(webhookUrl, {
+    const res = await fetch(check.url, {
       method: 'POST',
+      redirect: 'manual',
       headers: {
         'Content-Type': 'application/json',
         'x-hotel-id': String(hotelId),
@@ -54,10 +67,6 @@ async function pingFaacRelayWebhook({
       signal: AbortSignal.timeout(3000),
     })
     const latencyMs = Date.now() - started
-    let relayBody = null
-    try {
-      relayBody = await res.json()
-    } catch (_) {}
 
     if (!dryRun && res.ok) {
       recordDevicePulse({ hotelId, deviceId: payload.deviceId, latencyMs })
@@ -68,9 +77,7 @@ async function pingFaacRelayWebhook({
       reachable: res.ok,
       statusCode: res.status,
       latencyMs,
-      webhookUrl,
       dryRun: Boolean(dryRun),
-      relayBody,
       message: res.ok
         ? (dryRun
             ? `Controladora FAAC en línea (${latencyMs} ms) · Bornera OPEN-A lista (sin abrir barrera)`
@@ -78,13 +85,13 @@ async function pingFaacRelayWebhook({
         : `El relé respondió con código HTTP ${res.status}`,
     }
   } catch (err) {
+    console.warn(`[FAAC] Diagnostic ping failed hotel=${hotelId} device=${payload.deviceId}: ${err.name}`)
     return {
       configured: true,
       reachable: false,
       latencyMs: Date.now() - started,
-      webhookUrl,
       dryRun: Boolean(dryRun),
-      message: `Controladora IP no accesible en ${webhookUrl}: ${err.message}`,
+      message: 'Controladora IP no accesible desde el servidor',
     }
   }
 }
@@ -121,20 +128,28 @@ function triggerFaacBarrierPulse({
   const webhookUrl = typeof faacConfig?.relayWebhookUrl === 'string'
     ? faacConfig.relayWebhookUrl.trim()
     : ''
-  if (/^https?:\/\//i.test(webhookUrl)) {
+  if (webhookUrl) {
     const t0 = Date.now()
-    fetch(webhookUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-hotel-id': String(hotelId),
-        'x-hotel-iot-token': generateHotelIotToken(hotelId),
-      },
-      body: JSON.stringify(pulse),
-      signal: AbortSignal.timeout(2500),
-    })
+    validateRelayWebhookUrl(webhookUrl)
+      .then(check => {
+        if (!check.ok) {
+          console.warn(`[FAAC] Relay URL bloqueada por política SSRF hotel=${hotelId}: ${check.reason}`)
+          return null
+        }
+        return fetch(check.url, {
+          method: 'POST',
+          redirect: 'manual',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-hotel-id': String(hotelId),
+            'x-hotel-iot-token': generateHotelIotToken(hotelId),
+          },
+          body: JSON.stringify(pulse),
+          signal: AbortSignal.timeout(2500),
+        })
+      })
       .then(async res => {
-        if (res.ok) {
+        if (res && res.ok) {
           const latencyMs = Date.now() - t0
           recordDevicePulse({ hotelId, deviceId: pulse.deviceId, latencyMs })
           emitRealtimeEvent({
@@ -149,7 +164,9 @@ function triggerFaacBarrierPulse({
           })
         }
       })
-      .catch(() => {})
+      .catch(err => {
+        console.warn(`[FAAC] Relay pulse failed hotel=${hotelId} device=${pulse.deviceId}: ${err?.name || 'Error'}`)
+      })
   }
 
   emitRealtimeEvent({
@@ -218,8 +235,9 @@ async function generateReservationQr(reservationId, checkIn, checkOut) {
 /**
  * Valida un token QR escaneado por barrera vehicular FAAC, garaje o cerradura de puerta.
  */
-async function validateQrToken(rawToken, deviceId = null) {
+async function validateQrToken(rawToken, deviceId = null, options = {}) {
   const { validateQrTokenSignature, hashQrToken } = require('./crypto')
+  const { authenticatedHotelId = null } = options
 
   // 1. Verificar firma criptográfica HMAC-SHA256
   const signatureValid = validateQrTokenSignature(rawToken)
@@ -251,15 +269,22 @@ async function validateQrToken(rawToken, deviceId = null) {
 
   const now = dayjs()
   const room = accessToken.reservation.room
+  if (authenticatedHotelId && room.hotel.id !== authenticatedHotelId) {
+    await logAccessEvent(accessToken.id, 'DENIED', deviceId, { reason: 'cross_tenant_device' })
+    return { allowed: false, message: 'Este QR no pertenece a este establecimiento' }
+  }
+
   const settings = normalizeHotelSettings(room.hotel?.settings)
   const faacConfig = settings.faac
 
   const normalizedDevice = typeof deviceId === 'string' ? deviceId.trim().toLowerCase() : ''
   const isFaacExit =
+    normalizedDevice === String(faacConfig?.exitDeviceId || '').trim().toLowerCase() ||
     normalizedDevice.startsWith('faac-salida') ||
     normalizedDevice.startsWith('faac-exit') ||
     normalizedDevice.startsWith('barrera-salida')
   const isFaacEntry =
+    normalizedDevice === String(faacConfig?.entryDeviceId || '').trim().toLowerCase() ||
     (normalizedDevice.startsWith('faac') && !isFaacExit) ||
     normalizedDevice.startsWith('barrera-faac')
   const isGarageGate =
@@ -267,17 +292,15 @@ async function validateQrToken(rawToken, deviceId = null) {
     (normalizedDevice.startsWith('barrera') && !isFaacEntry && !isFaacExit) ||
     normalizedDevice.startsWith('gate')
   const isSharedGate =
-    !normalizedDevice ||
     isFaacEntry ||
     isFaacExit ||
     isGarageGate ||
-    normalizedDevice.startsWith('lock-demo')
+    (env.isDev() && (!normalizedDevice || normalizedDevice.startsWith('lock-demo')))
 
   const exitGraceMinutes = Number(faacConfig?.exitGraceMinutes ?? 15)
   const withinExitGrace =
     isFaacExit &&
-    accessToken.reservation.status !== 'COMPLETED' &&
-    accessToken.reservation.status !== 'CANCELLED' &&
+    ['ACTIVE', 'EXPIRED'].includes(accessToken.reservation.status) &&
     now.isBefore(dayjs(accessToken.validUntil).add(exitGraceMinutes, 'minute'))
 
   // 3. Verificar si está activo (permitiendo gracia de salida en barrera FAAC de salida)
@@ -330,21 +353,65 @@ async function validateQrToken(rawToken, deviceId = null) {
     }
   }
 
-  // 6. Acceso permitido — incrementar contador
-  const updatedToken = await prisma.accessToken.update({
-    where: { id: accessToken.id },
-    data: { usedCount: { increment: 1 } },
-  })
-
+  // 6. Acceso permitido — reclamo atómico de uso + (en salida FAAC) cierre de estadía antes de pulsar relé
   let accessZone = 'ROOM_DOOR'
   if (isFaacEntry) accessZone = 'FAAC_ENTRY'
   else if (isFaacExit) accessZone = 'FAAC_EXIT'
   else if (isGarageGate) accessZone = 'GARAGE_GATE'
 
-  await logAccessEvent(accessToken.id, 'OPEN', deviceId, {
-    accessZone,
-    usedExitGrace: Boolean(isPastValidUntil && withinExitGrace),
+  const txResult = await prisma.$transaction(async (tx) => {
+    const claimed = await tx.accessToken.updateMany({
+      where: {
+        id: accessToken.id,
+        ...(withinExitGrace ? {} : { isActive: true }),
+        usedCount: { lt: accessToken.maxUses },
+      },
+      data: { usedCount: { increment: 1 } },
+    })
+
+    if (claimed.count !== 1) {
+      return { ok: false }
+    }
+
+    const updated = await tx.accessToken.findUnique({
+      where: { id: accessToken.id },
+      select: { usedCount: true, maxUses: true },
+    })
+
+    await tx.accessLog.create({
+      data: {
+        accessTokenId: accessToken.id,
+        event: 'OPEN',
+        deviceId,
+        metadata: {
+          accessZone,
+          usedExitGrace: Boolean(isPastValidUntil && withinExitGrace),
+        },
+      },
+    })
+
+    if (isFaacExit) {
+      await tx.reservation.update({
+        where: { id: accessToken.reservationId },
+        data: { status: 'COMPLETED', checkOut: new Date() },
+      })
+      await tx.accessToken.update({
+        where: { id: accessToken.id },
+        data: { isActive: false },
+      })
+      await tx.room.update({
+        where: { id: room.id },
+        data: { status: 'CLEANING' },
+      })
+    }
+
+    return { ok: true, usedCount: updated?.usedCount ?? accessToken.usedCount + 1 }
   })
+
+  if (!txResult.ok) {
+    await logAccessEvent(accessToken.id, 'DENIED', deviceId, { reason: 'inactive_or_max_uses_race' })
+    return { allowed: false, message: 'Código QR desactivado o límite de usos alcanzado' }
+  }
 
   let faacPulse = null
   if (isFaacEntry || isFaacExit) {
@@ -359,24 +426,7 @@ async function validateQrToken(rawToken, deviceId = null) {
       triggeredBy: 'QR_TOTEM',
     })
 
-    // Al escanear la salida en el tótem FAAC, el cliente abandona el establecimiento:
-    // Se completa la estadía, se desactiva el QR y la habitación pasa a 'Requiere Limpieza' (CLEANING)
     if (isFaacExit) {
-      await prisma.$transaction([
-        prisma.reservation.update({
-          where: { id: accessToken.reservationId },
-          data: { status: 'COMPLETED', checkOut: new Date() },
-        }),
-        prisma.accessToken.update({
-          where: { id: accessToken.id },
-          data: { isActive: false },
-        }),
-        prisma.room.update({
-          where: { id: room.id },
-          data: { status: 'CLEANING' },
-        }),
-      ])
-
       emitRealtimeEvent({
         hotelId: room.hotel.id,
         guestId: accessToken.reservation.guestId,
@@ -433,8 +483,8 @@ async function validateQrToken(rawToken, deviceId = null) {
     isBarrier: isFaacEntry || isFaacExit || isGarageGate,
     usedExitGrace: Boolean(isPastValidUntil && withinExitGrace),
     faacPulse,
-    usedCount: updatedToken.usedCount,
-    maxUses: updatedToken.maxUses,
+    usedCount: txResult.usedCount,
+    maxUses: accessToken.maxUses,
     validUntil: accessToken.validUntil,
   }
 }

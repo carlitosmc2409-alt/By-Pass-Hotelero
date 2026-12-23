@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kDebugMode, kIsWeb;
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/models.dart';
@@ -45,6 +45,11 @@ class ApiClient {
   static Future<void> setCustomBaseUrl(String url) async {
     final clean = url.trim().replaceAll(RegExp(r'/+$'), '');
     if (clean.isEmpty) return;
+    final parsed = Uri.tryParse(clean);
+    if (parsed == null || !parsed.hasScheme || parsed.host.isEmpty) return;
+    if (!kDebugMode && parsed.scheme != 'https') {
+      throw const ApiException(400, 'En producción la URL del servidor debe usar HTTPS');
+    }
     baseUrl = clean;
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -152,6 +157,11 @@ class ApiClient {
       await prefs.remove(_kHotelIdKey);
       await prefs.remove(_kHotelNameKey);
       await prefs.remove(_kStaffNameKey);
+      // Limpiar llaves QR offline cacheadas al cerrar sesión (dispositivos compartidos)
+      final offlineKeys = prefs.getKeys().where((k) => k.startsWith('offline_qr_')).toList();
+      for (final key in offlineKeys) {
+        await prefs.remove(key);
+      }
     } catch (_) {}
   }
 
@@ -178,21 +188,42 @@ class ApiClient {
     };
   }
 
-  Future<bool> _tryRefresh() async {
+  Future<bool>? _refreshInFlight;
+
+  Future<bool> _tryRefresh() {
+    final existing = _refreshInFlight;
+    if (existing != null) return existing;
+    final future = _performRefresh().whenComplete(() {
+      _refreshInFlight = null;
+    });
+    _refreshInFlight = future;
+    return future;
+  }
+
+  Future<bool> _performRefresh() async {
     final rt = _refreshToken;
     if (rt == null || rt.isEmpty) return false;
     try {
-      final res = await http.post(
-        Uri.parse('$baseUrl/auth/refresh'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'refreshToken': rt}),
-      );
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/auth/refresh'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'refreshToken': rt}),
+          )
+          .timeout(const Duration(seconds: 15));
       if (res.statusCode >= 200 && res.statusCode < 300) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         final newAccess = data['accessToken'] as String?;
         final newRefresh = data['refreshToken'] as String?;
         if (newAccess != null && newAccess.isNotEmpty) {
-          await _persistTokens(newAccess, newRefresh ?? rt);
+          await _persistTokens(
+            newAccess,
+            newRefresh ?? rt,
+            role: _currentRole,
+            hotelId: _currentHotelId,
+            hotelName: _currentHotelName,
+            staffName: _staffName,
+          );
           return true;
         }
       }
@@ -203,9 +234,9 @@ class ApiClient {
   Future<http.Response> _authorizedSend(
     Future<http.Response> Function() requestFn,
   ) async {
-    var res = await requestFn();
+    var res = await requestFn().timeout(const Duration(seconds: 20));
     if (res.statusCode == 401 && await _tryRefresh()) {
-      res = await requestFn();
+      res = await requestFn().timeout(const Duration(seconds: 20));
     }
     return res;
   }
@@ -282,7 +313,17 @@ class ApiClient {
   }
 
   Future<dynamic> _decodeAny(http.Response res) async {
-    final decoded = res.body.isNotEmpty ? jsonDecode(res.body) : {};
+    dynamic decoded = {};
+    if (res.body.isNotEmpty) {
+      try {
+        decoded = jsonDecode(res.body);
+      } on FormatException {
+        throw ApiException(
+          res.statusCode,
+          'Respuesta inesperada del servidor (HTTP ${res.statusCode})',
+        );
+      }
+    }
     if (res.statusCode >= 200 && res.statusCode < 300) {
       return decoded;
     }
@@ -806,7 +847,7 @@ class ApiClient {
   }) async {
     final endpoint = _currentRole == 'CLEANING' ? 'cleaning-status' : 'status';
     final res = await _authorizedSend(
-      () => http.put(
+      () => http.patch(
         Uri.parse('$baseUrl/rooms/$roomId/$endpoint'),
         headers: _headers(),
         body: jsonEncode({'status': status}),
@@ -817,8 +858,8 @@ class ApiClient {
 
   Future<Map<String, dynamic>> deliverRoomServiceOrder(String orderId) async {
     final res = await _authorizedSend(
-      () => http.put(
-        Uri.parse('$baseUrl/reservations/orders/$orderId/deliver'),
+      () => http.patch(
+        Uri.parse('$baseUrl/reservations/$orderId/deliver-order'),
         headers: _headers(jsonBody: false),
       ),
     );

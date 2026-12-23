@@ -1984,7 +1984,9 @@ const uint32_t RELAY_PULSE_MS = $pulseMs; // Bornera J5: OPEN-A + GND
                 child: _hotels.length > 1
                     ? DropdownButtonHideUnderline(
                         child: DropdownButton<String>(
-                          value: _selectedHotelId,
+                          value: _hotels.any((h) => h['id'] == _selectedHotelId)
+                              ? _selectedHotelId
+                              : null,
                           dropdownColor: OwnerTheme.surface,
                           items: _hotels
                               .map(
@@ -3501,7 +3503,7 @@ const uint32_t RELAY_PULSE_MS = $pulseMs; // Bornera J5: OPEN-A + GND
                     ),
                   ),
                   title: Text(
-                    'Bs. ${(ev['amountVes'] as num).toStringAsFixed(2)} · Ref ${ev['reference']}',
+                    'Bs. ${(double.tryParse('${ev['amountVes'] ?? 0}') ?? 0.0).toStringAsFixed(2)} · Ref ${ev['reference'] ?? 'N/D'}',
                     style: const TextStyle(fontWeight: FontWeight.bold),
                   ),
                   subtitle: Text(

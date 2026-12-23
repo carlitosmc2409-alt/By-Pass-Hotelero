@@ -123,36 +123,40 @@ class _StealthCalculatorScreenState extends State<StealthCalculatorScreen> {
 
   Future<void> _openPinConfigDialog() async {
     final ctrl = TextEditingController();
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF14161D),
-        title: const Text('Desbloquear vista privada'),
-        content: TextField(
-          controller: ctrl,
-          obscureText: true,
-          keyboardType: TextInputType.number,
-          decoration: const InputDecoration(
-            labelText: 'Ingresa tu PIN (por defecto 2409)',
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: const Color(0xFF14161D),
+          title: const Text('Desbloquear vista privada'),
+          content: TextField(
+            controller: ctrl,
+            obscureText: true,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(
+              labelText: 'Ingresa tu PIN',
+            ),
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Cancelar'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                if (ctrl.text.trim() == _savedPin) {
+                  Navigator.of(ctx).pop();
+                  widget.onUnlock();
+                }
+              },
+              child: const Text('Abrir'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('Cancelar'),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              if (ctrl.text.trim() == _savedPin) {
-                Navigator.of(ctx).pop();
-                widget.onUnlock();
-              }
-            },
-            child: const Text('Abrir'),
-          ),
-        ],
-      ),
-    );
+      );
+    } finally {
+      ctrl.dispose();
+    }
   }
 
   @override
@@ -218,13 +222,7 @@ class _StealthCalculatorScreenState extends State<StealthCalculatorScreen> {
                       ],
                     ),
                   ),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'Tip: escribe tu PIN y pulsa "=" para regresar',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 11, color: Colors.white24),
-                  ),
-                  const SizedBox(height: 14),
+                  const SizedBox(height: 18),
                   ...keys.take(4).map((row) {
                     return Padding(
                       padding: const EdgeInsets.only(bottom: 10),
@@ -249,7 +247,6 @@ class _StealthCalculatorScreenState extends State<StealthCalculatorScreen> {
                                     ),
                                   ),
                                   onPressed: () => _onKey(k),
-                                  onLongPress: k == '=' ? widget.onUnlock : null,
                                   child: Text(
                                     k,
                                     style: const TextStyle(

@@ -6,6 +6,7 @@ const {
   pingFaacRelayWebhook,
 } = require('../../utils/qr')
 const { validateHotelIotToken } = require('../../utils/crypto')
+const env = require('../../config/env')
 const { recordDeviceHeartbeat, listHotelDevices } = require('../../utils/iotRegistry')
 const { normalizeHotelSettings } = require('../../utils/hotelSettings')
 const { emitRealtimeEvent } = require('../../utils/eventBus')
@@ -14,8 +15,9 @@ const dayjs = require('dayjs')
 const { z } = require('zod')
 
 const validateSchema = z.object({
-  token: z.string().min(10),
-  deviceId: z.string().optional(),
+  token: z.string().min(10).max(256),
+  deviceId: z.string().max(80).optional(),
+  hotelId: z.string().uuid().optional(),
 })
 
 const checkoutSchema = z.object({
@@ -36,8 +38,25 @@ const ownerFaacPulseSchema = z.object({
 // POST /api/v1/access/validate
 // Llamado por el tótem óptico de la barrera FAAC o la cerradura IoT al escanear el QR
 async function handleValidateQr(request, reply) {
-  const { token, deviceId } = validateSchema.parse(request.body)
-  const result = await validateQrToken(token, deviceId)
+  const { token, deviceId, hotelId } = validateSchema.parse(request.body)
+  const iotToken = request.headers['x-hotel-iot-token']
+  const headerHotelId = request.headers['x-hotel-id']
+  const claimedHotelId = String(hotelId || headerHotelId || '')
+
+  let authenticatedHotelId = null
+  if (claimedHotelId && iotToken) {
+    if (!validateHotelIotToken(claimedHotelId, String(iotToken))) {
+      return reply.status(401).send({ allowed: false, message: 'Token de controladora IoT inválido' })
+    }
+    authenticatedHotelId = claimedHotelId
+  } else if (!env.isDev()) {
+    return reply.status(401).send({
+      allowed: false,
+      message: 'Se requieren hotelId y header x-hotel-iot-token en producción',
+    })
+  }
+
+  const result = await validateQrToken(token, deviceId, { authenticatedHotelId })
   const statusCode = result.allowed ? 200 : 403
   return reply.status(statusCode).send(result)
 }
@@ -86,10 +105,17 @@ async function handleGuestOpenFaac(request, reply) {
   const deviceId = direction === 'EXIT' ? faacConfig.exitDeviceId : faacConfig.entryDeviceId
 
   if (reservation.accessToken) {
-    await prisma.accessToken.update({
-      where: { id: reservation.accessToken.id },
+    const claimed = await prisma.accessToken.updateMany({
+      where: {
+        id: reservation.accessToken.id,
+        ...(canExitWithGrace ? {} : { isActive: true }),
+        usedCount: { lt: reservation.accessToken.maxUses },
+      },
       data: { usedCount: { increment: 1 } },
     })
+    if (claimed.count !== 1) {
+      return reply.status(403).send({ message: 'Código QR desactivado o límite de aperturas alcanzado' })
+    }
     await prisma.accessLog.create({
       data: {
         accessTokenId: reservation.accessToken.id,
@@ -164,7 +190,9 @@ async function handleOwnerPulseFaac(request, reply) {
   const { hotelId, direction, reason } = ownerFaacPulseSchema.parse(request.body)
 
   const hotel = await prisma.hotel.findUnique({ where: { id: hotelId } })
-  if (!hotel || hotel.ownerId !== request.user.id) {
+  const isOwner = request.user.role === 'OWNER' && hotel?.ownerId === request.user.id
+  const isReceptionist = request.user.role === 'RECEPTIONIST' && request.user.hotelId === hotel?.id
+  if (!hotel || (!isOwner && !isReceptionist)) {
     return reply.status(403).send({ message: 'Sin acceso a este hotel' })
   }
 
@@ -177,8 +205,8 @@ async function handleOwnerPulseFaac(request, reply) {
     direction,
     deviceId,
     faacConfig,
-    roomName: reason || 'Apertura Manual Panel',
-    triggeredBy: 'OWNER_PANEL',
+    roomName: reason || (isReceptionist ? 'Apertura Manual Recepción' : 'Apertura Manual Panel'),
+    triggeredBy: isReceptionist ? 'RECEPTION_PANEL' : 'OWNER_PANEL',
   })
 
   return reply.send({
@@ -344,7 +372,9 @@ async function handleIotHeartbeat(request, reply) {
 async function handleListIotDevices(request, reply) {
   const { hotelId } = request.params
   const hotel = await prisma.hotel.findUnique({ where: { id: hotelId } })
-  if (!hotel || hotel.ownerId !== request.user.id) {
+  const isOwner = request.user.role === 'OWNER' && hotel?.ownerId === request.user.id
+  const isReceptionist = request.user.role === 'RECEPTIONIST' && request.user.hotelId === hotel?.id
+  if (!hotel || (!isOwner && !isReceptionist)) {
     return reply.status(403).send({ message: 'Sin acceso a este hotel' })
   }
   return reply.send({
@@ -358,7 +388,9 @@ async function handleListIotDevices(request, reply) {
 async function handleTestFaacRelay(request, reply) {
   const { hotelId, direction, dryRun } = testRelaySchema.parse(request.body)
   const hotel = await prisma.hotel.findUnique({ where: { id: hotelId } })
-  if (!hotel || hotel.ownerId !== request.user.id) {
+  const isOwner = request.user.role === 'OWNER' && hotel?.ownerId === request.user.id
+  const isReceptionist = request.user.role === 'RECEPTIONIST' && request.user.hotelId === hotel?.id
+  if (!hotel || (!isOwner && !isReceptionist)) {
     return reply.status(403).send({ message: 'Sin acceso a este hotel' })
   }
 
@@ -375,62 +407,76 @@ async function handleTestFaacRelay(request, reply) {
 
 const offlineSyncSchema = z.object({
   hotelId: z.string().uuid(),
-  deviceId: z.string().min(1),
+  deviceId: z.string().min(1).max(80),
   events: z.array(
     z.object({
-      token: z.string().min(10),
-      timestamp: z.union([z.string(), z.number()]),
+      token: z.string().min(10).max(256),
+      timestamp: z.union([z.string().max(64), z.number().nonnegative()]),
       granted: z.boolean(),
-      reason: z.string().optional(),
+      reason: z.string().max(120).optional(),
     })
-  ).min(1),
+  ).min(1).max(100),
 })
 
 // POST /api/v1/access/iot/offline-sync
 // Recibe eventos de apertura concedidos offline por el ESP32 cuando el tótem no tenía conexión
 async function handleIotOfflineSync(request, reply) {
   const data = offlineSyncSchema.parse(request.body)
-  const iotToken =
-    request.headers['x-hotel-iot-token'] ||
-    request.headers['x-hotel-bridge-token'] ||
-    ''
+  const iotToken = String(request.headers['x-hotel-iot-token'] || '')
 
-  if (!validateHotelIotToken(data.hotelId, String(iotToken))) {
+  if (!validateHotelIotToken(data.hotelId, iotToken)) {
     return reply.status(401).send({ message: 'Token de controladora IoT inválido' })
   }
 
   const { hashQrToken } = require('../../utils/crypto')
   let syncedCount = 0
+  let skippedCrossTenant = 0
 
   for (const item of data.events) {
     const tokenHash = hashQrToken(item.token)
     const accessToken = await prisma.accessToken.findUnique({
       where: { tokenHash },
+      include: {
+        reservation: {
+          select: { room: { select: { hotelId: true } } },
+        },
+      },
     })
 
-    if (accessToken) {
+    if (!accessToken) continue
+    if (accessToken.reservation?.room?.hotelId !== data.hotelId) {
+      skippedCrossTenant++
+      continue
+    }
+
+    if (item.granted) {
       await prisma.accessToken.update({
         where: { id: accessToken.id },
         data: { usedCount: { increment: 1 } },
       })
-      await prisma.accessLog.create({
-        data: {
-          accessTokenId: accessToken.id,
-          event: item.granted ? 'OPEN' : 'DENIED',
-          deviceId: data.deviceId,
-          ipAddress: request.ip,
-          metadata: {
-            offlineBuffered: true,
-            offlineTimestamp: item.timestamp,
-            reason: item.reason || null,
-          },
-        },
-      })
-      syncedCount++
     }
+    await prisma.accessLog.create({
+      data: {
+        accessTokenId: accessToken.id,
+        event: item.granted ? 'OPEN' : 'DENIED',
+        deviceId: data.deviceId,
+        ipAddress: request.ip,
+        metadata: {
+          offlineBuffered: true,
+          offlineTimestamp: item.timestamp,
+          reason: item.reason || null,
+        },
+      },
+    })
+    syncedCount++
   }
 
-  return reply.send({ ok: true, syncedCount, totalReceived: data.events.length })
+  return reply.send({
+    ok: true,
+    syncedCount,
+    skippedCrossTenant,
+    totalReceived: data.events.length,
+  })
 }
 
 module.exports = {

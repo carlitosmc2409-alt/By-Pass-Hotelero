@@ -6,6 +6,27 @@ if (env.RESEND_API_KEY) {
   resendClient = new Resend(env.RESEND_API_KEY)
 }
 
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function safeSubject(value) {
+  return String(value ?? '').replace(/[\r\n]+/g, ' ').trim()
+}
+
+function safeHref(url) {
+  const s = String(url ?? '').trim()
+  if (/^https:\/\//i.test(s) || (env.isDev() && /^http:\/\/localhost/i.test(s))) {
+    return escapeHtml(s)
+  }
+  return ''
+}
+
 /**
  * Enviar correo de bienvenida al registrarse un nuevo usuario (propietario o huésped)
  */
@@ -14,6 +35,9 @@ async function sendWelcomeEmail({ to, name, role = 'Huésped' }) {
     console.warn(`[EmailService] RESEND_API_KEY no configurada. Simulando bienvenida para: ${to}`)
     return { success: false, simulated: true }
   }
+
+  const safeName = escapeHtml(name)
+  const safeRole = escapeHtml(role)
 
   const html = `
   <!DOCTYPE html>
@@ -37,8 +61,8 @@ async function sendWelcomeEmail({ to, name, role = 'Huésped' }) {
         <div class="brand">StayPass</div>
       </div>
       <div class="badge">Cuenta Creada</div>
-      <h2>¡Bienvenido, ${name}!</h2>
-      <p>Tu cuenta como <strong>${role}</strong> ha sido configurada exitosamente en StayPass, el sistema de acceso inteligente y gestión hotelera sin fricción.</p>
+      <h2>¡Bienvenido, ${safeName}!</h2>
+      <p>Tu cuenta como <strong>${safeRole}</strong> ha sido configurada exitosamente en StayPass, el sistema de acceso inteligente y gestión hotelera sin fricción.</p>
       <p>Ahora puedes acceder a la plataforma, gestionar tus reservas y generar tu llave de acceso digital por código QR.</p>
       <p>Si tienes alguna duda o necesitas asistencia, estamos para ayudarte.</p>
       <div class="footer">
@@ -53,7 +77,7 @@ async function sendWelcomeEmail({ to, name, role = 'Huésped' }) {
     const data = await resendClient.emails.send({
       from: env.EMAIL_FROM,
       to,
-      subject: `¡Bienvenido a StayPass, ${name}!`,
+      subject: safeSubject(`¡Bienvenido a StayPass, ${name}!`),
       html,
     })
     return { success: true, data }
@@ -68,9 +92,17 @@ async function sendWelcomeEmail({ to, name, role = 'Huésped' }) {
  */
 async function sendPasswordResetEmail({ to, name, resetUrl, code }) {
   if (!resendClient) {
-    console.warn(`[EmailService] RESEND_API_KEY no configurada. Simulando recuperación para: ${to} (Código: ${code})`)
+    if (env.isDev()) {
+      console.warn(`[EmailService] DEV simulando recuperación para: ${to} (Código: ${code})`)
+    } else {
+      console.warn('[EmailService] RESEND_API_KEY no configurada en entorno no-dev; envío omitido.')
+    }
     return { success: false, simulated: true }
   }
+
+  const safeName = escapeHtml(name)
+  const safeCode = escapeHtml(code)
+  const safeUrl = safeHref(resetUrl)
 
   const html = `
   <!DOCTYPE html>
@@ -97,14 +129,14 @@ async function sendPasswordResetEmail({ to, name, resetUrl, code }) {
         <div class="brand">StayPass</div>
       </div>
       <h2>Recuperación de Contraseña</h2>
-      <p>Hola, ${name}. Hemos recibido una solicitud para restablecer la contraseña de tu cuenta StayPass.</p>
+      <p>Hola, ${safeName}. Hemos recibido una solicitud para restablecer la contraseña de tu cuenta StayPass.</p>
       
       <div class="code-box">
         <div style="font-size: 13px; color: #94a3b8; margin-bottom: 8px;">Tu código de seguridad:</div>
-        <div class="code">${code}</div>
+        <div class="code">${safeCode}</div>
       </div>
 
-      ${resetUrl ? `<div style="text-align: center; margin-bottom: 20px;"><a href="${resetUrl}" class="btn">Restablecer mi Contraseña</a></div>` : ''}
+      ${safeUrl ? `<div style="text-align: center; margin-bottom: 20px;"><a href="${safeUrl}" class="btn">Restablecer mi Contraseña</a></div>` : ''}
 
       <p class="warning">⚠️ Este código expirará en 15 minutos. Si no solicitaste este cambio, puedes ignorar este correo de forma segura.</p>
       <div class="footer">
@@ -119,7 +151,7 @@ async function sendPasswordResetEmail({ to, name, resetUrl, code }) {
     const data = await resendClient.emails.send({
       from: env.EMAIL_FROM,
       to,
-      subject: `Código de recuperación de contraseña: ${code}`,
+      subject: safeSubject('Código de recuperación de contraseña — StayPass'),
       html,
     })
     return { success: true, data }

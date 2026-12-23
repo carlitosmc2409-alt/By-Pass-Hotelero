@@ -2,7 +2,9 @@ const ctrl = require('./access.controller')
 
 async function accessRoutes(fastify) {
   // POST /api/v1/access/validate  — para tótems QR de barreras FAAC y cerraduras IoT
-  fastify.post('/validate', ctrl.handleValidateQr)
+  fastify.post('/validate', {
+    config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
+  }, ctrl.handleValidateQr)
 
   // POST /api/v1/access/faac/open  — huésped acciona barrera FAAC de entrada/salida desde la app
   fastify.post('/faac/open', {
@@ -25,10 +27,14 @@ async function accessRoutes(fastify) {
   }, ctrl.handleGetQr)
 
   // POST /api/v1/access/iot/heartbeat  — telemetría de tótems ESP32 / GM65 / relés FAAC
-  fastify.post('/iot/heartbeat', ctrl.handleIotHeartbeat)
+  fastify.post('/iot/heartbeat', {
+    config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
+  }, ctrl.handleIotHeartbeat)
 
   // POST /api/v1/access/iot/offline-sync — sincronización diferida de accesos concedidos offline
-  fastify.post('/iot/offline-sync', ctrl.handleIotOfflineSync)
+  fastify.post('/iot/offline-sync', {
+    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+  }, ctrl.handleIotOfflineSync)
 
   // GET /api/v1/access/iot/devices/:hotelId  — estado en vivo de controladoras IoT
   fastify.get('/iot/devices/:hotelId', {

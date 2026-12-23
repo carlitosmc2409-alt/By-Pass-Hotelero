@@ -192,7 +192,7 @@ class _HotelsScreenState extends State<HotelsScreen> {
                 if (mounted) {
                   ScaffoldMessenger.of(context).showSnackBar(
                     SnackBar(
-                      content: Text('PIN de camuflaje actualizado ($next).'),
+                      content: Text('PIN de camuflaje actualizado correctamente.'),
                     ),
                   );
                 }

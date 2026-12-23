@@ -34,8 +34,15 @@ const controllerState = {
   lastOpticalScan: null,
 }
 
+const HEX64_RE = /^[0-9a-f]{64}$/i
+const BIND_HOST = process.env.VIRTUAL_FAAC_HOST || '127.0.0.1'
+let relayOffTimer = null
+
 function computeHotelIotToken(hotelId) {
-  const secret = process.env.QR_SECRET_KEY || ''
+  const secret = process.env.QR_SECRET_KEY
+  if (!secret || secret.length < 16) {
+    throw new Error('QR_SECRET_KEY requerido (>=16 caracteres) para iniciar el emulador FAAC')
+  }
   return crypto
     .createHmac('sha256', secret)
     .update(`iot-faac:${String(hotelId)}`)
@@ -43,15 +50,19 @@ function computeHotelIotToken(hotelId) {
 }
 
 function verifyIotToken(hotelId, received) {
-  if (!hotelId || !received) return false
+  if (!hotelId || typeof received !== 'string' || !HEX64_RE.test(received)) return false
   const expected = Buffer.from(computeHotelIotToken(hotelId), 'hex')
-  const rx = Buffer.from(String(received), 'hex')
+  const rx = Buffer.from(received, 'hex')
   if (expected.length !== rx.length) return false
   return crypto.timingSafeEqual(expected, rx)
 }
 
 function pulseVirtualRelay(durationMs = 1000, meta = {}) {
-  const safeMs = Math.min(Math.max(Number(durationMs) || 1000, 200), 3000)
+  const rawMs = Number(durationMs)
+  const safeMs = Math.min(Math.max(Number.isFinite(rawMs) && rawMs > 0 ? rawMs : 1000, 200), 3000)
+  if (relayOffTimer) {
+    clearTimeout(relayOffTimer)
+  }
   controllerState.gpio26RelayClosed = true
   controllerState.pulseCount += 1
   controllerState.lastPulse = {
@@ -59,8 +70,9 @@ function pulseVirtualRelay(durationMs = 1000, meta = {}) {
     pulseDurationMs: safeMs,
     at: new Date().toISOString(),
   }
-  setTimeout(() => {
+  relayOffTimer = setTimeout(() => {
     controllerState.gpio26RelayClosed = false
+    relayOffTimer = null
   }, safeMs)
   return safeMs
 }
@@ -139,25 +151,42 @@ async function emitHeartbeats() {
 }
 
 function readJsonBody(req) {
-  return new Promise((resolve) => {
-    let raw = ''
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let totalBytes = 0
+    let aborted = false
     req.on('data', (chunk) => {
-      if (raw.length < 32768) raw += chunk
+      if (aborted) return
+      totalBytes += chunk.length
+      if (totalBytes > 32768) {
+        aborted = true
+        const err = new Error('Payload demasiado grande')
+        err.statusCode = 413
+        req.destroy()
+        return reject(err)
+      }
+      chunks.push(chunk)
     })
     req.on('end', () => {
+      if (aborted) return
+      const raw = Buffer.concat(chunks).toString('utf8')
+      if (!raw) return resolve({})
       try {
-        resolve(raw ? JSON.parse(raw) : {})
+        resolve(JSON.parse(raw))
       } catch (_) {
-        resolve({})
+        const err = new Error('JSON inválido')
+        err.statusCode = 400
+        reject(err)
       }
     })
+    req.on('error', reject)
   })
 }
 
 function sendJson(res, status, obj) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Origin': process.env.VIRTUAL_FAAC_CORS_ORIGIN || 'http://localhost:8083',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, x-hotel-iot-token, x-hotel-id',
   })
@@ -194,7 +223,12 @@ function startVirtualFaacController(port = PORT) {
     }
 
     if (req.method === 'POST' && url === '/rpc/pulse') {
-      const body = await readJsonBody(req)
+      let body
+      try {
+        body = await readJsonBody(req)
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, { ok: false, message: err.message })
+      }
       const hotelId = req.headers['x-hotel-id'] || controllerState.hotelId
       const rxToken = req.headers['x-hotel-iot-token'] || ''
 
@@ -232,7 +266,12 @@ function startVirtualFaacController(port = PORT) {
 
     // Simula que el lector óptico GM65 entrega por UART2 una trama QR al ESP32
     if (req.method === 'POST' && url === '/simulate-gm65-scan') {
-      const body = await readJsonBody(req)
+      let body
+      try {
+        body = await readJsonBody(req)
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, { ok: false, message: err.message })
+      }
       const rawToken = String(body.token || '').trim()
       const deviceId = String(body.deviceId || 'faac-entrada-1').trim()
 
@@ -291,13 +330,18 @@ function startVirtualFaacController(port = PORT) {
     return sendJson(res, 404, { ok: false, message: 'Ruta no encontrada en ESP32 virtual' })
   })
 
-  // Dual-stack (::1 + 127.0.0.1 + LAN) para respuesta instantánea en localhost de Windows
-  server.listen(port, () => {
+  // Vincular a loopback por defecto (exponer en LAN solo si VIRTUAL_FAAC_HOST se define explícitamente)
+  server.listen(port, BIND_HOST, () => {
     console.log(
-      `✅ Controladora Virtual ESP32 + Lector GM65 + FAAC activa en http://localhost:${port}`
+      `✅ Controladora Virtual ESP32 + Lector GM65 + FAAC activa en http://${BIND_HOST}:${port}`
     )
-    setTimeout(emitHeartbeats, 1200)
-    setInterval(emitHeartbeats, 12000)
+    const bootTimer = setTimeout(emitHeartbeats, 1200)
+    const hbInterval = setInterval(emitHeartbeats, 12000)
+    server.on('close', () => {
+      clearTimeout(bootTimer)
+      clearInterval(hbInterval)
+      if (relayOffTimer) clearTimeout(relayOffTimer)
+    })
   })
 
   return server

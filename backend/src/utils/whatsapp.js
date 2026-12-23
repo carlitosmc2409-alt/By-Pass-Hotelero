@@ -9,9 +9,9 @@ const env = require('../config/env')
  */
 async function sendWhatsAppOtp(phone, code, purpose) {
   const messages = {
-    PHONE_VERIFICATION: `🔐 *PMS Hotelero*\n\nTu código de verificación es: *${code}*\n\nVálido por ${env.OTP_EXPIRES_MINUTES} minutos.\n\n_No compartas este código con nadie._`,
-    LOGIN: `🔐 *PMS Hotelero*\n\nCódigo de acceso: *${code}*\n\nVálido por ${env.OTP_EXPIRES_MINUTES} minutos.`,
-    PASSWORD_RESET: `🔐 *PMS Hotelero*\n\nCódigo para restablecer contraseña: *${code}*\n\nVálido por ${env.OTP_EXPIRES_MINUTES} minutos.\n\n_Si no solicitaste esto, ignora este mensaje._`,
+    PHONE_VERIFICATION: `🔐 *StayPass*\n\nTu código de verificación es: *${code}*\n\nVálido por ${env.OTP_EXPIRES_MINUTES} minutos.\n\n_No compartas este código con nadie._`,
+    LOGIN: `🔐 *StayPass*\n\nCódigo de acceso: *${code}*\n\nVálido por ${env.OTP_EXPIRES_MINUTES} minutos.`,
+    PASSWORD_RESET: `🔐 *StayPass*\n\nCódigo para restablecer contraseña: *${code}*\n\nVálido por ${env.OTP_EXPIRES_MINUTES} minutos.\n\n_Si no solicitaste esto, ignora este mensaje._`,
   }
 
   const message = messages[purpose] || `Tu código es: ${code}`

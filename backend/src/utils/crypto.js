@@ -46,6 +46,9 @@ function generateQrToken(reservationId) {
   return { rawToken, tokenHash }
 }
 
+const HEX64_RE = /^[0-9a-f]{64}$/i
+const HEX32_RE = /^[0-9a-f]{32}$/i
+
 /**
  * Valida la firma del token QR (autenticidad del token).
  * No verifica vigencia — eso lo hace la BD.
@@ -56,6 +59,7 @@ function validateQrTokenSignature(rawToken) {
   if (parts.length !== 4) return false
 
   const [reservationId, random, timestamp, signature] = parts
+  if (!HEX64_RE.test(signature)) return false
   const payload = `${reservationId}:${random}:${timestamp}`
 
   const expectedSignature = crypto
@@ -66,7 +70,6 @@ function validateQrTokenSignature(rawToken) {
   const received = Buffer.from(signature, 'hex')
   const expected = Buffer.from(expectedSignature, 'hex')
 
-  // timingSafeEqual lanza error si las longitudes difieren (firma malformada)
   if (received.length !== expected.length) return false
 
   return crypto.timingSafeEqual(received, expected)
@@ -94,7 +97,7 @@ function generateHotelBridgeToken(hotelId) {
  * Valida en tiempo constante el token de puente Android para un hotel específico.
  */
 function validateHotelBridgeToken(hotelId, receivedToken) {
-  if (!hotelId || typeof receivedToken !== 'string') return false
+  if (!hotelId || typeof receivedToken !== 'string' || !HEX64_RE.test(receivedToken)) return false
   const expectedHex = generateHotelBridgeToken(hotelId)
   const received = Buffer.from(receivedToken, 'hex')
   const expected = Buffer.from(expectedHex, 'hex')
@@ -114,17 +117,49 @@ function generateHotelIotToken(hotelId) {
 }
 
 /**
- * Valida en tiempo constante el token de hardware IoT (o acepta también el bridge token del hotel).
+ * Valida en tiempo constante el token exclusivo de hardware IoT (separación de dominio: no acepta bridgeToken BDV).
  */
 function validateHotelIotToken(hotelId, receivedToken) {
-  if (!hotelId || typeof receivedToken !== 'string') return false
+  if (!hotelId || typeof receivedToken !== 'string' || !HEX64_RE.test(receivedToken)) return false
   const expectedHex = generateHotelIotToken(hotelId)
   const received = Buffer.from(receivedToken, 'hex')
   const expected = Buffer.from(expectedHex, 'hex')
-  if (received.length === expected.length && crypto.timingSafeEqual(received, expected)) {
-    return true
-  }
-  return validateHotelBridgeToken(hotelId, receivedToken)
+  if (received.length !== expected.length) return false
+  return crypto.timingSafeEqual(received, expected)
+}
+
+/**
+ * Genera un token HMAC determinista por hotel para feeds iCal (Booking / Airbnb / Google Calendar)
+ * evitando que terceros puedan consultar la ocupación real sin autorización.
+ */
+function generateHotelIcalToken(hotelId) {
+  return crypto
+    .createHmac('sha256', env.QR_SECRET_KEY)
+    .update(`ical-feed:${String(hotelId)}`)
+    .digest('hex')
+    .slice(0, 32)
+}
+
+/**
+ * Valida en tiempo constante el token de suscripción iCal de un hotel.
+ */
+function validateHotelIcalToken(hotelId, receivedToken) {
+  if (!hotelId || typeof receivedToken !== 'string' || !HEX32_RE.test(receivedToken.trim())) return false
+  const expected = Buffer.from(generateHotelIcalToken(hotelId), 'utf8')
+  const received = Buffer.from(receivedToken.trim(), 'utf8')
+  if (received.length !== expected.length) return false
+  return crypto.timingSafeEqual(received, expected)
+}
+
+/**
+ * Comparación en tiempo constante para secretos Bearer / headers.
+ */
+function safeCompareStrings(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false
+  const bufA = Buffer.from(a, 'utf8')
+  const bufB = Buffer.from(b, 'utf8')
+  if (bufA.length !== bufB.length) return false
+  return crypto.timingSafeEqual(bufA, bufB)
 }
 
 module.exports = {
@@ -137,4 +172,7 @@ module.exports = {
   validateHotelBridgeToken,
   generateHotelIotToken,
   validateHotelIotToken,
+  generateHotelIcalToken,
+  validateHotelIcalToken,
+  safeCompareStrings,
 }
