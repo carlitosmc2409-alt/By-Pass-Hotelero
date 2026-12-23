@@ -1,0 +1,4422 @@
+openapi: 3.1.0
+info:
+  title: StayPass API
+  version: 1.0.0
+  summary: API REST, SSE e IoT para PMS hotelero autónomo, conciliación Pago Móvil y control de acceso vehicular/habitación en Venezuela.
+  description: |
+    Especificación OpenAPI 3.1.0 generada directamente desde el código en vivo del backend de **StayPass**
+    (`backend/src/config/app.js` y `backend/src/modules/*/*.routes.js`, Fastify 4 + Prisma + PostgreSQL).
+
+    ### Modelo de autenticación y separación de dominios
+    - **`bearerJwt`**: JWT HS256 (`Authorization: Bearer <accessToken>`). Roles válidos: `GUEST`, `OWNER`, `RECEPTIONIST`, `CLEANING`.
+      Access tokens de `GUEST` y `OWNER` duran `JWT_EXPIRES_IN` (por defecto `15m`) con refresh token rotativo de 7 días.
+      Access tokens de `CLEANING` y `RECEPTIONIST` duran `12h` (sin refresh token).
+    - **`hotelBridgeToken`**: Header `x-hotel-bridge-token` con HMAC-SHA256 de 64 hex derivado de
+      `PAGO_MOVIL_WEBHOOK_SECRET` y el prefijo `bdv-bridge:<hotelId>`. Exclusivo para el puente bancario Android.
+    - **`hotelIotToken`**: Header `x-hotel-iot-token` con HMAC-SHA256 de 64 hex derivado de
+      `QR_SECRET_KEY` y el prefijo `iot-faac:<hotelId>`. Exclusivo para controladoras ESP32, lectores GM65 y relés IP FAAC.
+      **Separación estricta de dominio:** un `x-hotel-bridge-token` jamás autentica endpoints IoT y viceversa.
+      *(Nota: `POST /api/v1/access/iot/heartbeat` lee `x-hotel-bridge-token` como header alternativo de transporte, pero lo valida
+      exclusivamente con `validateHotelIotToken`.)*
+    - **`webhookSecret`**: Header `x-webhook-secret` comparado en tiempo constante contra `PAGO_MOVIL_WEBHOOK_SECRET`.
+    - **`cronSecret`**: Header `x-cron-secret` (o `Authorization: Bearer <CRON_SECRET>`) comparado en tiempo constante contra `CRON_SECRET`
+      (en desarrollo hace fallback a `PAGO_MOVIL_WEBHOOK_SECRET` si `CRON_SECRET` está vacío).
+    - **Feed iCal protegido**: Query param `?key=<hmac32>` derivado de `QR_SECRET_KEY` con prefijo `ical-feed:<hotelId>` (obligatorio en producción).
+
+    ### Reglas de privacidad, RBAC y zona horaria
+    - **Rol `CLEANING` (Cero finanzas / Cero PII):** únicamente accede a `cleaning-board`, cambios de estado de habitaciones no ocupadas,
+      entrega de pedidos Room Service en esclusa/pasaplatos y stream SSE filtrado a `ROOM_STATUS_CHANGED`, `ROOM_SERVICE_ORDER` y
+      `ROOM_SERVICE_DELIVERED` usando `cleaningSafePayload`. No recibe montos ni datos del huésped.
+    - **Rol `OWNER` (Cero PII de huéspedes en dashboard/export):** `GET /api/v1/hotels/{id}/dashboard` omite nombre, teléfono y cédula de
+      huéspedes en `recentReservations` y enmascara `payerPhoneMasked` (últimos 4 dígitos) en `recentBankEvents`.
+      `GET /api/v1/saas/hotels/{hotelId}/export.csv` exporta en **UTF-8 con BOM**, zona horaria **`America/Caracas` (UTC-4 fijo)**,
+      sin PII de huéspedes y con neutralización de inyección de fórmulas (`=`, `+`, `-`, `@`, TAB, CR).
+    - **Rol `RECEPTIONIST` (Asistencia en lobby):** accede a `reception-board` (con nombre y teléfono del huésped para asistencia),
+      pagos pendientes, confirmación/rechazo manual auditado y pulso manual FAAC. No puede ver `bdv-bridge/status` ni `export.csv` ni `analytics`.
+    - **Reseñas públicas:** `GET /api/v1/reviews/hotel/{hotelId}`, `GET /api/v1/hotels`, `GET /api/v1/hotels/{id}` y `dashboard` muestran
+      `guestName: "Huésped verificado"`.
+    - **Cifrado de pago frecuente:** `paymentCedula` y `paymentPhone` del huésped se almacenan cifrados con `AES-256-GCM` y solo se exponen enmascarados.
+    - **Límite de cuerpo y rate limit global:** `bodyLimit` de `12 MB`. Rate limit global: `120 req/min` en producción (`1000 req/min` en desarrollo).
+  contact:
+    name: StayPass Engineering
+    url: https://by-pass-hotelero.vercel.app
+servers:
+  - url: https://api.tudominio.com
+    description: Producción (dominio propio / host persistente)
+  - url: https://by-pass-hotelero.vercel.app
+    description: Producción / Preview Vercel (PUBLIC_APP_URL por defecto)
+  - url: http://localhost:3000
+    description: Desarrollo local
+
+tags:
+  - name: Health
+    description: Verificación de liveness y readiness contra PostgreSQL.
+  - name: Auth
+    description: Registro, OTP WhatsApp, login multi-rol (`GUEST`, `OWNER`, `RECEPTIONIST`, `CLEANING`), tokens y catálogo de bancos venezolanos.
+  - name: Hotels
+    description: Catálogo público, menú Room Service, tableros operativos (`dashboard`, `cleaning-board`, `reception-board`), configuración FAAC y gestión de personal.
+  - name: Rooms
+    description: CRUD de habitaciones y transiciones de estado operativo / limpieza.
+  - name: Reservations
+    description: Reservas por hora o noche con céntimos únicos Zero-Click, extensiones `+1h..+24h` y Room Service anónimo por esclusa/pasaplatos.
+  - name: Payments
+    description: Reporte de comprobante, webhook multi-banco Pago Móvil (`0102`/`0134`/`0105`/`0108`/`0191`), heartbeat del puente Android y conciliación manual auditada.
+  - name: Access & IoT
+    description: Validación de QR HMAC-SHA256 (180 bytes), apertura de barreras FAAC (`OPEN-A + GND`), telemetría ESP32/GM65, `offline-sync` y diagnóstico de relé IP con protección SSRF.
+  - name: Realtime Events
+    description: Stream Server-Sent Events (SSE) filtrado estrictamente por rol y tenant.
+  - name: Integrations
+    description: Feeds iCalendar RFC 5545 protegidos por token HMAC `?key=` para Booking.com, Airbnb y Google Calendar.
+  - name: Reviews
+    description: Reseñas verificadas de estadías completadas o activas, anonimizadas en vistas públicas.
+  - name: SaaS & Analytics
+    description: Planes comerciales, simulador ROI, analítica de 30 días, suscripción y exportación contable/SENIAT en CSV (`UTC-4`).
+  - name: Internal
+    description: Disparador de tareas programadas (cron) para entornos serverless.
+
+paths:
+  # ── Health ───────────────────────────────────────────────────────────────────
+  /health:
+    get:
+      tags: [Health]
+      operationId: getHealth
+      summary: Liveness check del servicio
+      responses:
+        '200':
+          description: Servicio activo
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, service, timestamp]
+                properties:
+                  status:
+                    type: string
+                    const: ok
+                  service:
+                    type: string
+                    const: staypass-api
+                  timestamp:
+                    type: string
+                    format: date-time
+              example:
+                status: ok
+                service: staypass-api
+                timestamp: '2026-12-23T06:00:00.000Z'
+
+  /health/ready:
+    get:
+      tags: [Health]
+      operationId: getHealthReady
+      summary: Readiness check con ping a PostgreSQL (timeout 3000 ms)
+      responses:
+        '200':
+          description: Base de datos alcanzable
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, database, latencyMs, timestamp, env]
+                properties:
+                  status:
+                    type: string
+                    const: ready
+                  database:
+                    type: string
+                    const: ok
+                  latencyMs:
+                    type: integer
+                    example: 14
+                  timestamp:
+                    type: string
+                    format: date-time
+                  env:
+                    type: string
+                    example: production
+        '503':
+          description: Base de datos inaccesible o timeout
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, database, latencyMs, message, timestamp]
+                properties:
+                  status:
+                    type: string
+                    const: degraded
+                  database:
+                    type: string
+                    const: unreachable
+                  latencyMs:
+                    type: integer
+                    example: 3002
+                  message:
+                    type: string
+                    example: Base de datos no disponible temporalmente
+                  timestamp:
+                    type: string
+                    format: date-time
+
+  # ── Auth ─────────────────────────────────────────────────────────────────────
+  /api/v1/auth/guest/register:
+    post:
+      tags: [Auth]
+      operationId: registerGuest
+      summary: Registrar huésped y enviar OTP por WhatsApp
+      description: |
+        Rate limit dedicado: **10 req / 15 min**. Exige código de banco venezolano válido de 4 dígitos para el perfil Pago Móvil frecuente.
+        `paymentCedula` y `paymentPhone` se cifran en BD con `AES-256-GCM`; si se omiten, se usan `cedula` y `phone`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GuestRegisterRequest'
+            example:
+              fullName: María Rodríguez
+              phone: '+584121234567'
+              cedula: V-24567890
+              paymentBank: '0102'
+              paymentPhone: '+584121234567'
+              paymentCedula: V-24567890
+              password: Password1
+      responses:
+        '201':
+          description: Huésped registrado; OTP enviado por WhatsApp
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [message, guestId]
+                properties:
+                  message:
+                    type: string
+                    example: Registro exitoso. Revisa tu WhatsApp para verificar tu número.
+                  guestId:
+                    type: string
+                    format: uuid
+        '409':
+          description: Teléfono o cédula ya registrados
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /api/v1/auth/guest/verify-otp:
+    post:
+      tags: [Auth]
+      operationId: verifyGuestOtp
+      summary: Verificar código OTP de 6 dígitos
+      description: 'Rate limit dedicado: **10 req / 15 min**. Consumo atómico en BD para evitar condiciones de carrera (TOCTOU).'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, code, purpose]
+              properties:
+                phone:
+                  $ref: '#/components/schemas/VenezuelaPhone'
+                code:
+                  type: string
+                  pattern: '^\d{6}$'
+                  example: '482910'
+                purpose:
+                  $ref: '#/components/schemas/OtpPurpose'
+      responses:
+        '200':
+          description: OTP válido (si `purpose` es `PHONE_VERIFICATION`, activa la cuenta)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /api/v1/auth/guest/request-otp:
+    post:
+      tags: [Auth]
+      operationId: requestGuestOtp
+      summary: Solicitar nuevo código OTP por WhatsApp
+      description: 'Rate limit dedicado: **5 req / 15 min**. Invalida OTPs previos del mismo `purpose`.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, purpose]
+              properties:
+                phone:
+                  $ref: '#/components/schemas/VenezuelaPhone'
+                purpose:
+                  $ref: '#/components/schemas/OtpPurpose'
+      responses:
+        '200':
+          description: OTP enviado con teléfono enmascarado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+              example:
+                message: 'Código OTP enviado a +58412****'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /api/v1/auth/guest/login:
+    post:
+      tags: [Auth]
+      operationId: loginGuest
+      summary: Iniciar sesión como huésped
+      description: 'Rate limit dedicado: **15 req / 15 min**. Requiere teléfono previamente verificado por OTP.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, password]
+              properties:
+                phone:
+                  $ref: '#/components/schemas/VenezuelaPhone'
+                password:
+                  type: string
+                  minLength: 1
+                  example: Password1
+      responses:
+        '200':
+          description: Par de tokens emitido
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenPairResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Cuenta desactivada o teléfono no verificado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /api/v1/auth/guest/me:
+    get:
+      tags: [Auth]
+      operationId: getGuestProfile
+      summary: Perfil del huésped autenticado
+      description: Requiere rol `GUEST`. `paymentProfile` se devuelve descifrado únicamente en memoria y enmascarado (últimos 4 caracteres).
+      security:
+        - bearerJwt: []
+      responses:
+        '200':
+          description: Perfil del huésped
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GuestProfile'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/auth/guest/payment-profile:
+    put:
+      tags: [Auth]
+      operationId: updateGuestPaymentProfile
+      summary: Actualizar perfil frecuente de Pago Móvil del huésped
+      description: Requiere rol `GUEST`. `paymentCedula` y `paymentPhone` se cifran con `AES-256-GCM` y se utilizan para matching Zero-Click.
+      security:
+        - bearerJwt: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [paymentCedula, paymentBank, paymentPhone]
+              properties:
+                paymentCedula:
+                  $ref: '#/components/schemas/VenezuelaCedula'
+                paymentBank:
+                  $ref: '#/components/schemas/VenezuelaBankCode'
+                paymentPhone:
+                  $ref: '#/components/schemas/VenezuelaPhone'
+            example:
+              paymentCedula: V-24567890
+              paymentBank: '0134'
+              paymentPhone: '+584149876543'
+      responses:
+        '200':
+          description: Perfil de pago frecuente actualizado
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [message, paymentProfile]
+                properties:
+                  message:
+                    type: string
+                  paymentProfile:
+                    $ref: '#/components/schemas/MaskedPaymentProfile'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/v1/auth/banks:
+    get:
+      tags: [Auth]
+      operationId: listBanks
+      summary: Catálogo público de bancos venezolanos (Pago Móvil)
+      description: Retorna los 25 bancos registrados en `backend/src/utils/banks.js` con código interbancario de 4 dígitos.
+      responses:
+        '200':
+          description: Lista de bancos
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [code, name]
+                  properties:
+                    code:
+                      type: string
+                      example: '0102'
+                    name:
+                      type: string
+                      example: Banco de Venezuela
+              example:
+                - code: '0102'
+                  name: Banco de Venezuela
+                - code: '0105'
+                  name: Mercantil
+                - code: '0108'
+                  name: Provincial
+                - code: '0134'
+                  name: Banesco
+                - code: '0191'
+                  name: Banco Nacional de Crédito (BNC)
+
+  /api/v1/auth/refresh:
+    post:
+      tags: [Auth]
+      operationId: refreshToken
+      summary: Renovar accessToken JWT de `GUEST` u `OWNER`
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken:
+                  type: string
+                  minLength: 1
+      responses:
+        '200':
+          description: Nuevo accessToken emitido
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accessToken]
+                properties:
+                  accessToken:
+                    type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: Revocar refreshToken activo
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken:
+                  type: string
+                  minLength: 1
+      responses:
+        '200':
+          description: Sesión cerrada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+              example:
+                message: Sesión cerrada exitosamente
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/v1/auth/owner/register:
+    post:
+      tags: [Auth]
+      operationId: registerOwner
+      summary: Registrar propietario de hotel
+      description: 'Rate limit dedicado: **5 req / 15 min**. Exige contraseña >=10 caracteres con mayúscula, número y carácter especial.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OwnerRegisterRequest'
+      responses:
+        '201':
+          description: Propietario registrado
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [message, ownerId]
+                properties:
+                  message:
+                    type: string
+                  ownerId:
+                    type: string
+                    format: uuid
+        '409':
+          description: Email, teléfono o cédula ya registrados
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /api/v1/auth/owner/login:
+    post:
+      tags: [Auth]
+      operationId: loginOwner
+      summary: Iniciar sesión como propietario (`OWNER`)
+      description: 'Rate limit dedicado: **10 req / 15 min**.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+                  minLength: 1
+      responses:
+        '200':
+          description: Par de tokens emitido
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenPairResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /api/v1/auth/owner/me:
+    get:
+      tags: [Auth]
+      operationId: getOwnerProfile
+      summary: Perfil del propietario autenticado
+      security:
+        - bearerJwt: []
+      responses:
+        '200':
+          description: Perfil del propietario
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                    format: uuid
+                  fullName:
+                    type: string
+                  email:
+                    type: string
+                    format: email
+                  phone:
+                    type: string
+                  cedula:
+                    type: string
+                  isActive:
+                    type: boolean
+                  createdAt:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/auth/cleaning/login:
+    post:
+      tags: [Auth]
+      operationId: loginCleaning
+      summary: Login operativo de personal de limpieza (`CLEANING`) con alias y PIN
+      description: |
+        Rate limit dedicado: **10 req / 15 min**. Emite un JWT de **12 horas** restringido al hotel del empleado.
+        **Cero acceso financiero y cero PII de huéspedes.**
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [alias, pin]
+              properties:
+                hotelCode:
+                  type: string
+                  maxLength: 120
+                  description: UUID o slug del hotel (opcional si solo existen <=25 hoteles activos).
+                alias:
+                  type: string
+                  minLength: 2
+                  maxLength: 40
+                  example: camarera.ana
+                pin:
+                  type: string
+                  minLength: 4
+                  maxLength: 20
+                  example: '4821'
+      responses:
+        '200':
+          description: Sesión operativa iniciada
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accessToken, role, hotelId, hotelName, staffName, alias]
+                properties:
+                  accessToken:
+                    type: string
+                  role:
+                    type: string
+                    const: CLEANING
+                  hotelId:
+                    type: string
+                    format: uuid
+                  hotelName:
+                    type: string
+                  staffName:
+                    type: string
+                  alias:
+                    type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /api/v1/auth/receptionist/login:
+    post:
+      tags: [Auth]
+      operationId: loginReceptionist
+      summary: Login de recepcionista (`RECEPTIONIST`) con usuario y contraseña
+      description: 'Rate limit dedicado: **10 req / 15 min**. Emite un JWT de **12 horas** acotado al hotel del recepcionista.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                hotelCode:
+                  type: string
+                  maxLength: 120
+                username:
+                  type: string
+                  minLength: 2
+                  maxLength: 60
+                  example: lobby.carlos
+                password:
+                  type: string
+                  minLength: 8
+                  maxLength: 100
+      responses:
+        '200':
+          description: Sesión de recepción iniciada
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accessToken, role, hotelId, hotelName, staffName, username]
+                properties:
+                  accessToken:
+                    type: string
+                  role:
+                    type: string
+                    const: RECEPTIONIST
+                  hotelId:
+                    type: string
+                    format: uuid
+                  hotelName:
+                    type: string
+                  staffName:
+                    type: string
+                  username:
+                    type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /api/v1/auth/forgot-password:
+    post:
+      tags: [Auth]
+      operationId: forgotPassword
+      summary: Solicitar código de recuperación para propietario por correo (Resend)
+      description: 'Rate limit dedicado: **5 req / 15 min**. Respuesta anti-enumeración idéntica exista o no el correo.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+      responses:
+        '200':
+          description: Solicitud aceptada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /api/v1/auth/reset-password:
+    post:
+      tags: [Auth]
+      operationId: resetPassword
+      summary: Restablecer contraseña de propietario con código de 6 dígitos
+      description: 'Rate limit dedicado: **5 req / 15 min**. Revoca todos los refresh tokens activos del propietario al actualizar la contraseña.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, code, newPassword]
+              properties:
+                email:
+                  type: string
+                  format: email
+                code:
+                  type: string
+                  pattern: '^\d{6}$'
+                newPassword:
+                  type: string
+                  minLength: 10
+                  maxLength: 100
+      responses:
+        '200':
+          description: Contraseña actualizada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  # ── Hotels ───────────────────────────────────────────────────────────────────
+  /api/v1/hotels:
+    get:
+      tags: [Hotels]
+      operationId: listPublicHotels
+      summary: Listar hoteles activos y sus habitaciones disponibles/ocupadas
+      parameters:
+        - name: city
+          in: query
+          schema:
+            type: string
+          description: Filtro parcial case-insensitive por ciudad (ej. `Caracas`).
+        - name: page
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+      responses:
+        '200':
+          description: Listado paginado de hoteles activos
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, total, page, limit]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PublicHotelListItem'
+                  total:
+                    type: integer
+                  page:
+                    type: integer
+                  limit:
+                    type: integer
+    post:
+      tags: [Hotels]
+      operationId: createHotel
+      summary: Crear hotel del propietario autenticado
+      security:
+        - bearerJwt: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HotelUpsertRequest'
+      responses:
+        '201':
+          description: Hotel creado
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/v1/hotels/my:
+    get:
+      tags: [Hotels]
+      operationId: listOwnerHotels
+      summary: Listar hoteles del propietario autenticado (sin hashes de personal)
+      security:
+        - bearerJwt: []
+      responses:
+        '200':
+          description: Hoteles del propietario
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/hotels/{id}:
+    get:
+      tags: [Hotels]
+      operationId: getPublicHotel
+      summary: Detalle público de un hotel activo
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Detalle público del hotel (reseñas anonimizadas)
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Hotels]
+      operationId: updateHotel
+      summary: Actualizar datos básicos o cuenta Pago Móvil del hotel
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HotelUpsertRequest'
+      responses:
+        '200':
+          description: Hotel actualizado
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/v1/hotels/{id}/menu:
+    get:
+      tags: [Hotels]
+      operationId: getHotelMenu
+      summary: Menú discreto de Room Service, tasa BCV vigente y configuración pública FAAC
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Catálogo y configuración pública del hotel
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  hotelId:
+                    type: string
+                    format: uuid
+                  hotelName:
+                    type: string
+                  currentExchangeRate:
+                    type: ['number', 'null']
+                  faac:
+                    type: object
+                    properties:
+                      enabled:
+                        type: boolean
+                      model:
+                        type: string
+                      entryDeviceId:
+                        type: string
+                        example: faac-entrada-1
+                      exitDeviceId:
+                        type: string
+                        example: faac-salida-1
+                      exitGraceMinutes:
+                        type: integer
+                        example: 15
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/RoomServiceMenuItem'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/hotels/{id}/dashboard:
+    get:
+      tags: [Hotels]
+      operationId: getOwnerDashboard
+      summary: Dashboard integral del propietario (Cero PII de huéspedes)
+      description: |
+        Requiere rol `OWNER` y propiedad del hotel.
+        - **Privacidad estricta:** `recentReservations` omite datos del huésped y `recentBankEvents` enmascara `payerPhoneMasked` (últimos 4 dígitos).
+        - Devuelve tokens HMAC derivados por dominio: `bdvBridgeToken` (64 hex), `iotHardwareToken` (64 hex) e `icalFeedToken` / `icalFeedUrl` (32 hex).
+        - Los cortes `revenueToday*` y `revenueMonth*` se calculan en **`America/Caracas` (UTC-4 fijo)**.
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Snapshot operativo, financiero y tokens de integración
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnerDashboardResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/hotels/{id}/cleaning-board:
+    get:
+      tags: [Hotels]
+      operationId: getCleaningBoard
+      summary: Tablero operativo de limpieza (Cero finanzas / Cero PII)
+      description: |
+        Accesible por `CLEANING` (del mismo hotel) u `OWNER` (dueño del hotel).
+        **Regla estricta de privacidad:** nunca incluye precios, montos, referencias bancarias ni datos personales del huésped.
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Tablero de habitaciones y entregas pendientes en esclusa/pasaplatos
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CleaningBoardResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/hotels/{id}/reception-board:
+    get:
+      tags: [Hotels]
+      operationId: getReceptionBoard
+      summary: Tablero de recepción y asistencia al cliente en lobby
+      description: Accesible por `RECEPTIONIST` (del mismo hotel) u `OWNER`. Incluye `guestName`/`guestPhone` y pagos pendientes para contingencias.
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Estado del hotel, pagos pendientes y entregas Room Service
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/hotels/{id}/operations:
+    put:
+      tags: [Hotels]
+      operationId: updateHotelOperations
+      summary: Configurar barreras FAAC y/o menú Room Service
+      description: |
+        Requiere rol `OWNER`. Si se envía `faac.relayWebhookUrl`, se aplica la política anti-SSRF (`backend/src/utils/urlGuard.js`):
+        en producción **exige `https://`**, bloquea credenciales incrustadas, loopback, `.local`/`.internal`, RFC1918, CGNAT, link-local/metadata
+        y resuelve DNS para rechazar IPs privadas. En desarrollo permite `http://localhost` y `http://127.0.0.1` (emulador `:3090`).
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                faac:
+                  $ref: '#/components/schemas/FaacConfig'
+                roomServiceMenu:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/RoomServiceMenuItem'
+      responses:
+        '200':
+          description: Configuración operativa actualizada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  faac:
+                    $ref: '#/components/schemas/FaacConfig'
+                  roomServiceMenu:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/RoomServiceMenuItem'
+        '400':
+          description: '`relayWebhookUrl` rechazada por política SSRF'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/v1/hotels/{id}/staff:
+    post:
+      tags: [Hotels]
+      operationId: createHotelStaff
+      summary: Crear cuenta de personal (`CLEANING` o `RECEPTIONIST`)
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, alias, pin]
+              properties:
+                role:
+                  type: string
+                  enum: [CLEANING, RECEPTIONIST]
+                  default: CLEANING
+                name:
+                  type: string
+                  minLength: 2
+                  maxLength: 80
+                alias:
+                  type: string
+                  minLength: 2
+                  maxLength: 40
+                  pattern: '^[a-zA-Z0-9._-]+$'
+                pin:
+                  type: string
+                  minLength: 4
+                  maxLength: 100
+                  description: PIN (limpieza) o contraseña >=8 (recepcionista).
+                phone:
+                  type: string
+                email:
+                  type: string
+      responses:
+        '201':
+          description: Personal creado (sin exponer hashes)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  hotelCode:
+                    type: string
+                  cleaningStaff:
+                    type: array
+                    items:
+                      type: object
+                  receptionStaff:
+                    type: array
+                    items:
+                      type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Alias o usuario duplicado en el hotel
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/v1/hotels/{id}/staff/{staffId}:
+    delete:
+      tags: [Hotels]
+      operationId: deleteHotelStaff
+      summary: Revocar cuenta de personal operativo
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+        - name: staffId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Cuenta revocada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  cleaningStaff:
+                    type: array
+                    items:
+                      type: object
+                  receptionStaff:
+                    type: array
+                    items:
+                      type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  # ── Rooms ────────────────────────────────────────────────────────────────────
+  /api/v1/rooms:
+    post:
+      tags: [Rooms]
+      operationId: createRoom
+      summary: Crear habitación en un hotel del propietario
+      security:
+        - bearerJwt: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomCreateRequest'
+      responses:
+        '201':
+          description: Habitación creada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Room'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/v1/rooms/{id}:
+    get:
+      tags: [Rooms]
+      operationId: getRoom
+      summary: Obtener detalle público de una habitación no deshabilitada
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Detalle de habitación
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Room'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Rooms]
+      operationId: updateRoom
+      summary: Actualizar datos/precios de habitación (`OWNER`)
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomUpdateRequest'
+      responses:
+        '200':
+          description: Habitación actualizada (emite `ROOM_STATUS_CHANGED` por SSE)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Room'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/v1/rooms/{id}/status:
+    patch:
+      tags: [Rooms]
+      operationId: patchRoomStatus
+      summary: Cambiar estado de habitación (incluye liberar `OCCUPIED` para `OWNER`/`RECEPTIONIST`)
+      description: |
+        `OWNER` y `RECEPTIONIST` pueden liberar una habitación `OCCUPIED` (completa la reserva `ACTIVE` y desactiva su QR).
+        El rol `CLEANING` **no puede** alterar una habitación `OCCUPIED` ni asignar `DISABLED`.
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [AVAILABLE, CLEANING, MAINTENANCE, DISABLED]
+      responses:
+        '200':
+          description: Estado actualizado y evento `ROOM_STATUS_CHANGED` emitido
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Room'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    put:
+      tags: [Rooms]
+      operationId: putRoomStatus
+      summary: Alias PUT de `PATCH /api/v1/rooms/{id}/status`
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [AVAILABLE, CLEANING, MAINTENANCE, DISABLED]
+      responses:
+        '200':
+          description: Estado actualizado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Room'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/v1/rooms/{id}/cleaning-status:
+    patch:
+      tags: [Rooms]
+      operationId: patchRoomCleaningStatus
+      summary: Actualizar estado operativo de limpieza (`AVAILABLE`, `CLEANING`, `MAINTENANCE`)
+      description: Accesible por `CLEANING`, `RECEPTIONIST` u `OWNER`. Rechaza con `400` si la habitación está `OCCUPIED`.
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [AVAILABLE, CLEANING, MAINTENANCE]
+      responses:
+        '200':
+          description: Estado actualizado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                    format: uuid
+                  name:
+                    type: string
+                  status:
+                    $ref: '#/components/schemas/RoomStatus'
+                  updatedAt:
+                    type: string
+                    format: date-time
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Rooms]
+      operationId: putRoomCleaningStatus
+      summary: Alias PUT de `PATCH /api/v1/rooms/{id}/cleaning-status`
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [AVAILABLE, CLEANING, MAINTENANCE]
+      responses:
+        '200':
+          description: Estado actualizado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                    format: uuid
+                  name:
+                    type: string
+                  status:
+                    $ref: '#/components/schemas/RoomStatus'
+                  updatedAt:
+                    type: string
+                    format: date-time
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ── Reservations ─────────────────────────────────────────────────────────────
+  /api/v1/reservations:
+    post:
+      tags: [Reservations]
+      operationId: createReservation
+      summary: Crear reserva con bloqueo pesimista y céntimos únicos Zero-Click
+      description: |
+        Requiere rol `GUEST`. Ejecuta `pg_advisory_xact_lock` por hotel y `SELECT ... FOR UPDATE` sobre la habitación para prevenir
+        solapamientos y asignar un monto único en Bolívares (`+0.01 .. +0.99`) si existen pagos abiertos idénticos.
+        `durationHours >= 24` aplica `pricePerNight`; de lo contrario, `pricePerHour * durationHours`.
+        Ventana de pago configurable vía `PAYMENT_HOLD_MINUTES` (por defecto `10 min`).
+      security:
+        - bearerJwt: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [roomId, checkIn, durationHours, gateway]
+              properties:
+                roomId:
+                  type: string
+                  format: uuid
+                checkIn:
+                  type: string
+                  format: date-time
+                  description: Entre `-10 min` y `+90 días` respecto al servidor.
+                durationHours:
+                  type: integer
+                  minimum: 1
+                  maximum: 72
+                  example: 4
+                gateway:
+                  $ref: '#/components/schemas/PaymentGateway'
+      responses:
+        '201':
+          description: Reserva creada en estado `PENDING_PAYMENT`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReservationInitResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Habitación no disponible o conflicto horario
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          description: Tasa BCV temporalmente no disponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/reservations/my:
+    get:
+      tags: [Reservations]
+      operationId: listGuestReservations
+      summary: Listar hasta 30 reservas del huésped autenticado
+      description: Excluye sub-registros pagados de extensión/consumo (`EXTENSION_OF:`, `ROOM_SERVICE_OF:`); incluye los pendientes de pago.
+      security:
+        - bearerJwt: []
+      responses:
+        '200':
+          description: Lista de reservas del huésped
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/reservations/{id}/extend:
+    post:
+      tags: [Reservations]
+      operationId: extendReservation
+      summary: Extender una estadía activa (`+1h .. +24h`)
+      description: Crea una sub-reserva `EXTENSION_OF:<parentId>` que, al aprobarse el pago, amplía `checkOut` y `validUntil`/`maxUses` del QR existente.
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [extraHours]
+              properties:
+                extraHours:
+                  type: integer
+                  minimum: 1
+                  maximum: 24
+                  example: 2
+                gateway:
+                  $ref: '#/components/schemas/PaymentGateway'
+                  default: PAGO_MOVIL
+      responses:
+        '201':
+          description: Solicitud de extensión creada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReservationInitResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Conflicto con otra reserva en el horario siguiente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/v1/reservations/{id}/room-service:
+    post:
+      tags: [Reservations]
+      operationId: createRoomServiceOrder
+      summary: Crear pedido anónimo de Room Service (esclusa / pasaplatos)
+      description: Crea un sub-registro `ROOM_SERVICE_OF:<parentId>|<json>` con precios recalculados en servidor. Al aprobarse el pago emite `ROOM_SERVICE_ORDER` al tablero de limpieza sin PII.
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: object
+                    required: [id]
+                    properties:
+                      id:
+                        type: string
+                        example: combo-snacks
+                      qty:
+                        type: integer
+                        minimum: 1
+                        maximum: 10
+                        default: 1
+                guestNote:
+                  type: string
+                  maxLength: 180
+                gateway:
+                  $ref: '#/components/schemas/PaymentGateway'
+                  default: PAGO_MOVIL
+      responses:
+        '201':
+          description: Pedido discreto creado en espera de pago
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/v1/reservations/{id}/orders:
+    get:
+      tags: [Reservations]
+      operationId: listRoomServiceOrders
+      summary: Listar pedidos Room Service de una estadía
+      description: Permitido al huésped dueño de la reserva, al `OWNER` del hotel o al `RECEPTIONIST` del hotel.
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Pedidos asociados
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    orderId:
+                      type: string
+                      format: uuid
+                    status:
+                      $ref: '#/components/schemas/ReservationStatus'
+                    paymentId:
+                      type: ['string', 'null']
+                    paymentStatus:
+                      $ref: '#/components/schemas/PaymentStatus'
+                    deliveryStatus:
+                      type: string
+                      enum: [AWAITING_PAYMENT, PENDING_DELIVERY, DELIVERED_PASATURNO]
+                    deliveredAt:
+                      type: ['string', 'null']
+                      format: date-time
+                    totalAmount:
+                      type: number
+                    amountVes:
+                      type: ['number', 'null']
+                    items:
+                      type: array
+                      items:
+                        type: object
+                    guestNote:
+                      type: string
+                    createdAt:
+                      type: string
+                      format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/reservations/{orderId}/deliver-order:
+    patch:
+      tags: [Reservations]
+      operationId: deliverRoomServiceOrder
+      summary: Marcar pedido Room Service como entregado en esclusa/pasaplatos
+      description: |
+        El preHandler de ruta admite `OWNER`/`RECEPTIONIST`/`CLEANING`, pero la autorización de negocio en el controlador
+        permite únicamente al `OWNER` dueño o al personal `CLEANING` de ese hotel (`RECEPTIONIST` recibe `403`).
+        Emite `ROOM_SERVICE_DELIVERED` por SSE.
+      security:
+        - bearerJwt: []
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Pedido marcado como `DELIVERED_PASATURNO`
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  orderId:
+                    type: string
+                    format: uuid
+                  roomName:
+                    type: string
+                  items:
+                    type: array
+                    items:
+                      type: object
+                  deliveryStatus:
+                    type: string
+                    const: DELIVERED_PASATURNO
+                  deliveredAt:
+                    type: string
+                    format: date-time
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/reservations/{id}:
+    get:
+      tags: [Reservations]
+      operationId: getReservation
+      summary: Obtener detalle de una reserva
+      description: Permitido al huésped dueño, al `OWNER` del hotel o al `RECEPTIONIST` del hotel.
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Detalle de reserva con pago y metadata de `accessToken` (sin token raw)
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/reservations/hotel/{hotelId}:
+    get:
+      tags: [Reservations]
+      operationId: listHotelReservations
+      summary: Listar hasta 100 reservas recientes de un hotel (`OWNER` o `RECEPTIONIST`)
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/HotelIdParam'
+      responses:
+        '200':
+          description: Reservas del hotel ordenadas por `checkIn` descendente
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  # ── Payments ─────────────────────────────────────────────────────────────────
+  /api/v1/payments/{paymentId}/submit-proof:
+    post:
+      tags: [Payments]
+      operationId: submitPaymentProof
+      summary: Reportar referencia bancaria Pago Móvil e intentar conciliación automática
+      description: |
+        Requiere rol `GUEST` (dueño de la reserva). Normaliza `gatewayRef` a solo dígitos (>=4). Impide reutilización de una misma
+        referencia en dos pagos (`409`). Si `PAYMENT_MODE != 'manual'` y `gateway === 'PAGO_MOVIL'`, intenta conciliar al instante
+        contra `BankEvent` validando monto exacto en Bs y coincidencia fail-closed de al menos un identificador del pagador
+        (`payerPhone`, `payerCedula` o `payerBank`).
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/PaymentIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [gatewayRef]
+              properties:
+                gatewayRef:
+                  type: string
+                  minLength: 4
+                  example: '00984512'
+                notes:
+                  type: string
+                  maxLength: 500
+                skipAutoSimulate:
+                  type: boolean
+      responses:
+        '200':
+          description: Resultado de registro y/o conciliación automática (`APPROVED` o `PENDING_REVIEW`)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [APPROVED, PENDING_REVIEW]
+                  autoVerified:
+                    type: boolean
+                  isExtension:
+                    type: boolean
+                  isRoomService:
+                    type: boolean
+                  reservationId:
+                    type: string
+                    format: uuid
+                  orderReservationId:
+                    type: ['string', 'null']
+                    format: uuid
+                  bankEventId:
+                    type: string
+                    format: uuid
+                  reason:
+                    type: string
+                  expectedVes:
+                    type: number
+                  receivedVes:
+                    type: number
+                  message:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Referencia bancaria duplicada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/v1/payments/webhook/bdv-notification:
+    post:
+      tags: [Payments]
+      operationId: ingestBankNotificationWebhook
+      summary: Webhook de notificación bancaria multi-banco (Pago Móvil)
+      description: |
+        Autenticación aceptada (cualquiera de las dos):
+        - **`webhookSecret`**: header `x-webhook-secret` == `PAGO_MOVIL_WEBHOOK_SECRET`.
+        - **`hotelBridgeToken`**: header `x-hotel-bridge-token` válido para el `hotelId` del body.
+
+        **Adaptadores multi-banco en servidor (`backend/src/modules/payments/adapters/`):**
+        `parseBankNotification(rawText)` detecta automáticamente en el encabezado (aislando `Concepto`/`Motivo`/`Descripción`/`Observación`
+        contra prompt-injection o referencias falsas):
+        - `0102` Banco de Venezuela (`BDV_NOTIFICATION`)
+        - `0134` Banesco (`BANESCO_NOTIFICATION`)
+        - `0105` Mercantil / Tpago (`MERCANTIL_NOTIFICATION`)
+        - `0108` BBVA Provincial / Dinero Rápido (`PROVINCIAL_NOTIFICATION`)
+        - `0191` BNC (`BNC_NOTIFICATION`)
+
+        Si el parser regex no extrae monto o referencia, se ejecuta el fallback IA Gemini (`bdvAiExtractor.js`) si `GEMINI_API_KEY` está definida.
+        **Idempotencia:** reenvíos con mismo `(hotelId, reference, amountVes)` en una ventana de **24 horas** reutilizan el `BankEvent` existente
+        sin duplicar conciliaciones.
+        **Zero-Click:** si no existe pago reportado con esa referencia pero hay exactamente 1 pago `PENDING` abierto con el mismo monto exacto
+        en Bs (gracias a céntimos únicos) y el pagador coincide (`payerPhone`/`payerCedula` descifrados de AES-256-GCM), se auto-aprueba al instante.
+        *(Nota de implementación: el schema Zod HTTP actualmente valida `source` solo como `'SIMULATED' | 'BDV_NOTIFICATION'`, y no incluye
+        el campo opcional `bankCode` — la autodetección multi-banco ocurre sobre `rawText`.)*
+        En producción `source: "SIMULATED"` responde `403`.
+      security:
+        - hotelBridgeToken: []
+        - webhookSecret: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BdvWebhookPayload'
+            examples:
+              bdv_0102:
+                summary: Banco de Venezuela (0102) — texto crudo
+                value:
+                  hotelId: 11111111-1111-4111-8111-111111111111
+                  rawText: 'PagomovilBDV recibido por Bs. 1.000,00 del 0412-1234567 (0102) CI V-24567890 Ref: 00984512 Concepto: suite'
+                  source: BDV_NOTIFICATION
+              banesco_0134:
+                summary: Banesco (0134) — texto crudo
+                value:
+                  hotelId: 11111111-1111-4111-8111-111111111111
+                  rawText: 'Banesco PagoMovil: Pago recibido por Bs. 1.000,01 desde 0414-9876543 Banco 0134 Ref: 88214490'
+                  source: BDV_NOTIFICATION
+              mercantil_0105_structured:
+                summary: Mercantil / Tpago (0105) — estructurado
+                value:
+                  hotelId: 11111111-1111-4111-8111-111111111111
+                  amountVes: 1000.02
+                  reference: '77412098'
+                  payerPhone: '+584241112233'
+                  payerCedula: V-19876543
+                  payerBank: '0105'
+                  source: BDV_NOTIFICATION
+      responses:
+        '201':
+          description: Evento bancario registrado (o recuperado de forma idempotente) y resultado de conciliación
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BdvWebhookResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: '`source: SIMULATED` bloqueado en producción'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: No se pudo extraer referencia (>=4 dígitos) o monto en Bs válido
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/payments/webhook/bdv-bridge/heartbeat:
+    post:
+      tags: [Payments]
+      operationId: postBdvBridgeHeartbeat
+      summary: Heartbeat de salud del puente Android bancario
+      description: |
+        Requiere `x-hotel-bridge-token` válido para el `hotelId`. El estado se almacena en caché acotada en memoria (hasta 500 hoteles, TTL `120 s`)
+        y se persiste en `bdv_bridge_states` (best-effort, `bankCode: "0102"`).
+      security:
+        - hotelBridgeToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BdvBridgeHeartbeatRequest'
+            example:
+              hotelId: 11111111-1111-4111-8111-111111111111
+              pendingQueueCount: 0
+              forwardedCount: 42
+              version: StayPass-BDV-Bridge-2.0
+      responses:
+        '200':
+          description: Heartbeat confirmado
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, acknowledgedAt]
+                properties:
+                  status:
+                    type: string
+                    const: ok
+                  acknowledgedAt:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/payments/bdv-bridge/status/{hotelId}:
+    get:
+      tags: [Payments]
+      operationId: getBdvBridgeStatus
+      summary: Consultar estado en vivo del puente Android del hotel (`OWNER`)
+      description: 'El preHandler de ruta exige estrictamente rol `OWNER` (recepcionistas y limpieza reciben `403`). Considera `online: true` si el último heartbeat fue hace `<120 s`.'
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/HotelIdParam'
+      responses:
+        '200':
+          description: Telemetría del puente bancario
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BdvBridgeStatusResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/payments/{paymentId}/confirm:
+    post:
+      tags: [Payments]
+      operationId: confirmPaymentManually
+      summary: Confirmar pago manualmente por contingencia (`OWNER` o `RECEPTIONIST`)
+      description: Registra traza inmutable en `audit_logs` (`PAYMENT_CONFIRMED_MANUAL`), activa la reserva/extensión/pedido de forma atómica y emite eventos SSE.
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/PaymentIdParam'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                gatewayRef:
+                  type: string
+                gateway:
+                  $ref: '#/components/schemas/PaymentGateway'
+                notes:
+                  type: string
+                reason:
+                  type: string
+                  example: Verificado en estado de cuenta BDV tras intermitencia móvil
+      responses:
+        '200':
+          description: Pago aprobado manualmente
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  reservationId:
+                    type: string
+                    format: uuid
+                  orderReservationId:
+                    type: ['string', 'null']
+                    format: uuid
+                  isExtension:
+                    type: boolean
+                  isRoomService:
+                    type: boolean
+                  gateway:
+                    $ref: '#/components/schemas/PaymentGateway'
+                  gatewayRef:
+                    type: ['string', 'null']
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Referencia duplicada o pago procesado concurrentemente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/payments/{paymentId}/reject:
+    post:
+      tags: [Payments]
+      operationId: rejectPayment
+      summary: Rechazar pago y cancelar reserva (`OWNER` o `RECEPTIONIST`)
+      description: Registra traza en `audit_logs` (`PAYMENT_REJECTED`) y cambia el pago a `FAILED` y la reserva a `CANCELLED`.
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/PaymentIdParam'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason:
+                  type: string
+                  maxLength: 500
+      responses:
+        '200':
+          description: Pago rechazado y reserva cancelada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Pago procesado concurrentemente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/v1/payments/pending/{hotelId}:
+    get:
+      tags: [Payments]
+      operationId: listPendingPayments
+      summary: Listar pagos en `PENDING` o `PENDING_REVIEW` de un hotel (`OWNER` o `RECEPTIONIST`)
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/HotelIdParam'
+      responses:
+        '200':
+          description: Lista ordenada por `createdAt` ascendente
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  # ── Access & IoT ─────────────────────────────────────────────────────────────
+  /api/v1/access/validate:
+    post:
+      tags: [Access & IoT]
+      operationId: validateAccessQr
+      summary: Validar QR HMAC-SHA256 desde tótem FAAC o cerradura IoT
+      description: |
+        Rate limit dedicado: **60 req / 1 min**.
+        En producción **exige** `hotelId` (en body o header `x-hotel-id`) y header `x-hotel-iot-token` válido para ese hotel (separación de
+        dominio: no acepta `x-hotel-bridge-token`). Previene escaneos cruzados entre hoteles (`cross_tenant_device`).
+        Los tokens QR rotativos tienen **180 bytes** (`<uuid:36>:<randHex:64>:<tsMs:13>:<hmacSha256Hex:64>`).
+        Si `deviceId` corresponde a salida FAAC (`exitDeviceId`, `faac-salida*`, `faac-exit*`, `barrera-salida*`), aplica ventana de cortesía
+        `exitGraceMinutes` (default `15`), completa la estadía, desactiva el QR y pasa la habitación a `CLEANING`.
+      security:
+        - hotelIotToken: []
+      parameters:
+        - name: x-hotel-id
+          in: header
+          required: false
+          description: Alternativa a enviar `hotelId` en el cuerpo JSON.
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccessValidateRequest'
+            example:
+              hotelId: 11111111-1111-4111-8111-111111111111
+              deviceId: faac-entrada-1
+              token: 22222222-2222-4222-8222-222222222222:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1766470000000:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+      responses:
+        '200':
+          description: Acceso concedido; incluye `faacPulse` si es barrera FAAC
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessValidateResponse'
+        '401':
+          description: Faltan `hotelId`/`x-hotel-iot-token` en producción o token inválido
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessValidateResponse'
+        '403':
+          description: Firma inválida, QR inactivo/expirado, puerta equivocada, cross-tenant o límite de usos alcanzado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessValidateResponse'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /api/v1/access/faac/open:
+    post:
+      tags: [Access & IoT]
+      operationId: guestOpenFaac
+      summary: Apertura remota de barrera vehicular FAAC desde la app del huésped
+      description: Requiere rol `GUEST`. Si `direction === 'EXIT'`, completa la estadía, invalida el QR y pasa la habitación a `CLEANING` (admite gracia `exitGraceMinutes` si expiró).
+      security:
+        - bearerJwt: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reservationId]
+              properties:
+                reservationId:
+                  type: string
+                  format: uuid
+                direction:
+                  type: string
+                  enum: [ENTRY, EXIT]
+                  default: ENTRY
+      responses:
+        '200':
+          description: Pulso FAAC disparado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  allowed:
+                    type: boolean
+                  direction:
+                    type: string
+                    enum: [ENTRY, EXIT]
+                  roomName:
+                    type: string
+                  faacPulse:
+                    $ref: '#/components/schemas/FaacPulsePayload'
+                  message:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/v1/access/faac/owner-pulse:
+    post:
+      tags: [Access & IoT]
+      operationId: ownerPulseFaac
+      summary: Pulso manual de cortesía/emergencia a barrera FAAC (`OWNER` o `RECEPTIONIST`)
+      security:
+        - bearerJwt: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [hotelId]
+              properties:
+                hotelId:
+                  type: string
+                  format: uuid
+                direction:
+                  type: string
+                  enum: [ENTRY, EXIT]
+                  default: ENTRY
+                reason:
+                  type: string
+                  maxLength: 120
+      responses:
+        '200':
+          description: Pulso enviado por SSE y (si existe) webhook de relé IP
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  allowed:
+                    type: boolean
+                  faacPulse:
+                    $ref: '#/components/schemas/FaacPulsePayload'
+                  message:
+                    type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/v1/access/checkout:
+    post:
+      tags: [Access & IoT]
+      operationId: checkoutReservation
+      summary: Check-out manual del huésped
+      description: Aunque la ruta exige `authenticate`, el controlador verifica `reservation.guestId === request.user.id` (solo el huésped titular).
+      security:
+        - bearerJwt: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reservationId]
+              properties:
+                reservationId:
+                  type: string
+                  format: uuid
+      responses:
+        '200':
+          description: Estadía completada, QR invalidado y habitación puesta en `CLEANING`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/access/qr/{reservationId}:
+    get:
+      tags: [Access & IoT]
+      operationId: getReservationQr
+      summary: Emitir/rotar código QR HMAC de una reserva activa
+      description: |
+        El controlador verifica estrictamente `reservation.guestId === request.user.id` (solo el huésped titular).
+        Genera un QR `errorCorrectionLevel: "H"`, `margin: 3`, `width: 480` apto para lectores ópticos exteriores (GM65/GM67).
+      security:
+        - bearerJwt: []
+      parameters:
+        - name: reservationId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Imagen Data URL y token raw de 180 bytes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  qrDataUrl:
+                    type: string
+                    description: PNG en formato `data:image/png;base64,...`
+                  rawToken:
+                    type: string
+                    description: Token HMAC-SHA256 de 180 bytes (`reservationId:randomHex64:timestampMs:signatureHex64`).
+                  validFrom:
+                    type: string
+                    format: date-time
+                  validUntil:
+                    type: string
+                    format: date-time
+                  hotelId:
+                    type: string
+                    format: uuid
+                  hotelName:
+                    type: string
+                  roomName:
+                    type: string
+                  faac:
+                    type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/access/iot/heartbeat:
+    post:
+      tags: [Access & IoT]
+      operationId: postIotHeartbeat
+      summary: Telemetría periódica de controladoras ESP32 / GM65 / relés FAAC
+      description: |
+        Rate limit dedicado: **60 req / 1 min**. Exige token `x-hotel-iot-token` (validado estrictamente con `validateHotelIotToken`,
+        separación de dominio respecto a `x-hotel-bridge-token`). Emite evento `IOT_DEVICE_HEARTBEAT` por SSE.
+        El TTL de estado en línea es `45 s` (el firmware ESP32 oficial envía cada `15 s`).
+      security:
+        - hotelIotToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IotHeartbeatRequest'
+            example:
+              hotelId: 11111111-1111-4111-8111-111111111111
+              deviceId: faac-entrada-1
+              zone: FAAC_ENTRY
+              firmware: ESP32-StayPass-FAAC-1.2.0
+              rssiDbm: -48
+              opticalReader: GM65_UART_READY
+              safePhotocell: CLEAR
+              relayState: OPEN_NO
+              uptimeSec: 3640
+              emulated: false
+      responses:
+        '200':
+          description: Heartbeat registrado
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, device]
+                properties:
+                  ok:
+                    type: boolean
+                  device:
+                    $ref: '#/components/schemas/IotDevice'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /api/v1/access/iot/offline-sync:
+    post:
+      tags: [Access & IoT]
+      operationId: postIotOfflineSync
+      summary: Sincronización diferida de eventos buffered offline por el ESP32
+      description: |
+        Rate limit dedicado: **30 req / 1 min**. Exige `x-hotel-iot-token` (estrictamente, sin fallback).
+        Acepta lotes de `1..100` eventos con tokens de `10..256` caracteres (cubre tokens HMAC de 180 bytes sin truncar).
+        Eventos de otros hoteles se omiten y contabilizan en `skippedCrossTenant`.
+      security:
+        - hotelIotToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OfflineSyncRequest'
+      responses:
+        '200':
+          description: Lote sincronizado en `access_logs`
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, syncedCount, skippedCrossTenant, totalReceived]
+                properties:
+                  ok:
+                    type: boolean
+                  syncedCount:
+                    type: integer
+                  skippedCrossTenant:
+                    type: integer
+                  totalReceived:
+                    type: integer
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /api/v1/access/iot/devices/{hotelId}:
+    get:
+      tags: [Access & IoT]
+      operationId: listIotDevices
+      summary: Listar controladoras IoT detectadas para un hotel (`OWNER` o `RECEPTIONIST`)
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/HotelIdParam'
+      responses:
+        '200':
+          description: Dispositivos IoT registrados en `iotRegistry`
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hotelId, devices]
+                properties:
+                  hotelId:
+                    type: string
+                    format: uuid
+                  devices:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/IotDevice'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/access/iot/test-relay:
+    post:
+      tags: [Access & IoT]
+      operationId: testFaacRelay
+      summary: Diagnóstico de enlace HTTPS hacia relé IP de barrera FAAC (`OWNER` o `RECEPTIONIST`)
+      description: |
+        Ejecuta un `POST` firmado con `x-hotel-id` y `x-hotel-iot-token` hacia `faac.relayWebhookUrl` (`redirect: "manual"`, timeout `3000 ms`)
+        previa validación SSRF (`https://` obligatorio en producción, bloqueo de IPs privadas/reservadas).
+        Con `dryRun: true` verifica conectividad y estado de fotocélula sin cerrar el relé `OPEN-A + GND`.
+      security:
+        - bearerJwt: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [hotelId]
+              properties:
+                hotelId:
+                  type: string
+                  format: uuid
+                direction:
+                  type: string
+                  enum: [ENTRY, EXIT]
+                  default: ENTRY
+                dryRun:
+                  type: boolean
+                  default: true
+      responses:
+        '200':
+          description: Resultado diagnóstico del enlace
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  configured:
+                    type: boolean
+                  reachable:
+                    type: boolean
+                  blockedByPolicy:
+                    type: boolean
+                  statusCode:
+                    type: integer
+                  latencyMs:
+                    type: integer
+                  dryRun:
+                    type: boolean
+                  message:
+                    type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  # ── Realtime Events (SSE) ────────────────────────────────────────────────────
+  /api/v1/events/stream:
+    get:
+      tags: [Realtime Events]
+      operationId: subscribeEventStream
+      summary: Suscripción SSE en tiempo real filtrada por rol y tenant
+      description: |
+        Métodos de autenticación admitidos (en orden de evaluación):
+        1. **`bearerJwt`**: Header `Authorization: Bearer <jwt>` o query `?token=<jwt>` (`OWNER`, `RECEPTIONIST`, `CLEANING`, `GUEST`).
+        2. **Puente IoT / Quiosco**: `?hotelId=<uuid>&bridgeToken=<hmac64>` (validado con `validateHotelBridgeToken`).
+        3. **Solo en desarrollo**: `?hotelId=<uuid>&scope=kiosk` (rol `IOT_BRIDGE`).
+
+        Filtrado estricto de eventos:
+        - `OWNER`: todos los eventos de sus hoteles.
+        - `RECEPTIONIST`: todos los eventos de su `hotelId`.
+        - `CLEANING`: solo `ROOM_STATUS_CHANGED`, `ROOM_SERVICE_ORDER`, `ROOM_SERVICE_DELIVERED` usando `cleaningSafePayload` (cero finanzas / cero PII).
+        - `GUEST`: solo eventos donde `evt.guestId === principal.id`.
+        - `IOT_BRIDGE`: solo `FAAC_BARRIER_PULSE` y `DOOR_UNLOCK_PULSE` usando `cleaningSafePayload`.
+
+        Envía evento inicial `connected` y comentario keep-alive `: ping` cada `20 s`. Con `?once=1` cierra tras emitir `connected`.
+      security:
+        - bearerJwt: []
+        - {}
+      parameters:
+        - name: token
+          in: query
+          schema:
+            type: string
+          description: JWT alternativo para clientes `EventSource` que no permiten headers custom.
+        - name: hotelId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: bridgeToken
+          in: query
+          schema:
+            type: string
+            pattern: '^[0-9a-fA-F]{64}$'
+        - name: scope
+          in: query
+          schema:
+            type: string
+            enum: [kiosk]
+          description: Solo válido cuando `NODE_ENV=development`.
+        - name: once
+          in: query
+          schema:
+            type: string
+            enum: ['1']
+          description: Si vale `1`, cierra el stream inmediatamente después de emitir `connected`.
+      responses:
+        '200':
+          description: Flujo `text/event-stream; charset=utf-8`
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: |
+                event: connected
+                data: {"role":"IOT_BRIDGE","timestamp":"2026-12-23T06:00:00.000Z"}
+
+                event: message
+                data: {"type":"FAAC_BARRIER_PULSE","hotelId":"11111111-1111-4111-8111-111111111111","payload":{"controller":"FAAC","direction":"ENTRY","deviceId":"faac-entrada-1","roomName":"101","triggeredAt":"2026-12-23T06:00:05.000Z"},"timestamp":"2026-12-23T06:00:05.000Z"}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ── Integrations (iCal) ──────────────────────────────────────────────────────
+  /api/v1/integrations/ical/{hotelId}.ics:
+    get:
+      tags: [Integrations]
+      operationId: getHotelIcalFeed
+      summary: Feed iCalendar (RFC 5545) de todas las habitaciones del hotel
+      description: |
+        Para suscripción desde Booking.com, Airbnb o Google Calendar.
+        **Seguridad:** en producción exige `?key=<hmac32>` generado con `HMAC-SHA256(QR_SECRET_KEY, "ical-feed:<hotelId>").slice(0, 32)`
+        (disponible en `hotel.icalFeedUrl` de `GET /api/v1/hotels/{id}/dashboard`).
+        No expone PII del huésped: cada `VEVENT` usa `UID` hasheado y `SUMMARY:Ocupado - Suite <nombre>`.
+      parameters:
+        - $ref: '#/components/parameters/HotelIdParam'
+        - $ref: '#/components/parameters/IcalKeyParam'
+      responses:
+        '200':
+          description: Calendario `text/calendar; charset=utf-8`
+          content:
+            text/calendar:
+              schema:
+                type: string
+              example: |
+                BEGIN:VCALENDAR
+                VERSION:2.0
+                PRODID:-//StayPass PMS//Channel Sync iCal 1.0//ES
+                CALSCALE:GREGORIAN
+                METHOD:PUBLISH
+                X-WR-CALNAME:StayPass - Posada El Ávila (Todas las suites)
+                X-WR-TIMEZONE:UTC
+                END:VCALENDAR
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/integrations/ical/{hotelId}/{roomId}.ics:
+    get:
+      tags: [Integrations]
+      operationId: getRoomIcalFeed
+      summary: Feed iCalendar (RFC 5545) de una habitación específica
+      description: Mismas reglas de autenticación `?key=` HMAC-32 y privacidad sin PII que el feed general del hotel.
+      parameters:
+        - $ref: '#/components/parameters/HotelIdParam'
+        - name: roomId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/IcalKeyParam'
+      responses:
+        '200':
+          description: Calendario `text/calendar; charset=utf-8` de la habitación
+          content:
+            text/calendar:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # ── Reviews ──────────────────────────────────────────────────────────────────
+  /api/v1/reviews/hotel/{hotelId}:
+    get:
+      tags: [Reviews]
+      operationId: getHotelReviews
+      summary: Reputación pública y reseñas verificadas anonimizadas de un hotel
+      parameters:
+        - $ref: '#/components/parameters/HotelIdParam'
+      responses:
+        '200':
+          description: 'Promedio y hasta 20 reseñas recientes (con `guestName: "Huésped verificado"`)'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  hotelId:
+                    type: string
+                    format: uuid
+                  hotelName:
+                    type: string
+                  averageRating:
+                    type: ['number', 'null']
+                    example: 4.8
+                  reviewsCount:
+                    type: integer
+                    example: 24
+                  reviews:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ReviewPublic'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/reviews/reservation/{reservationId}:
+    post:
+      tags: [Reviews]
+      operationId: createReview
+      summary: Publicar reseña de una estadía verificada (`GUEST`)
+      description: Requiere rol `GUEST` titular de una reserva `ACTIVE`, `COMPLETED` o `EXPIRED` (no permite `ROOM_SERVICE_OF:` ni `EXTENSION_OF:`). Reemplaza reseña previa de la misma reserva.
+      security:
+        - bearerJwt: []
+      parameters:
+        - name: reservationId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rating]
+              properties:
+                rating:
+                  type: integer
+                  minimum: 1
+                  maximum: 5
+                tags:
+                  type: array
+                  maxItems: 6
+                  items:
+                    type: string
+                    maxLength: 40
+                comment:
+                  type: string
+                  maxLength: 500
+            example:
+              rating: 5
+              tags: [Discreto, Rápido, Limpio]
+              comment: Entrada por barrera FAAC sin bajar del vehículo.
+      responses:
+        '201':
+          description: Reseña creada (la respuesta del POST devuelve inicial discreta ej. `Carlos P.`; las vistas públicas devuelven `Huésped verificado`)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  review:
+                    type: object
+                  hotelRating:
+                    type: ['number', 'null']
+                  totalReviews:
+                    type: integer
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  # ── SaaS & Analytics ─────────────────────────────────────────────────────────
+  /api/v1/saas/plans:
+    get:
+      tags: [SaaS & Analytics]
+      operationId: getSaasPlans
+      summary: Catálogo comercial público de planes SaaS y add-on HaaS
+      responses:
+        '200':
+          description: Planes (`starter`, `pro`, `enterprise`) y kits HaaS
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [currency, billingCycle, pilotOffer, plans, haasAddons]
+                properties:
+                  currency:
+                    type: string
+                    const: USD
+                  billingCycle:
+                    type: string
+                    const: monthly
+                  pilotOffer:
+                    type: string
+                  plans:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SaasPlan'
+                  haasAddons:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                          example: faac-totem-kit
+                        name:
+                          type: string
+                        upfrontUsd:
+                          type: number
+                          example: 95
+                        monthlyUsd:
+                          type: number
+                          example: 29
+                        purchasePriceUsd:
+                          type: number
+                          example: 260
+                        notes:
+                          type: string
+
+  /api/v1/saas/roi-calculator:
+    get:
+      tags: [SaaS & Analytics]
+      operationId: calculateSaasRoi
+      summary: Simulador conservador de ROI mensual para hoteles/moteles en Venezuela
+      parameters:
+        - name: rooms
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 20
+        - name: avgRateUsd
+          in: query
+          schema:
+            type: number
+            minimum: 5
+            maximum: 500
+            default: 18
+        - name: turnsPerDay
+          in: query
+          schema:
+            type: number
+            minimum: 0.1
+            maximum: 8
+            default: 2.0
+        - name: cashLeakagePct
+          in: query
+          schema:
+            type: number
+            minimum: 0
+            maximum: 25
+            default: 6
+        - name: staffSalaryMonthlyUsd
+          in: query
+          schema:
+            type: number
+            minimum: 50
+            maximum: 2000
+            default: 220
+        - name: lanes
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 10
+            default: 1
+      responses:
+        '200':
+          description: Proyección mensual de ROI y plan recomendado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoiProjection'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/v1/saas/hotels/{hotelId}/analytics:
+    get:
+      tags: [SaaS & Analytics]
+      operationId: getHotelAnalytics
+      summary: Analítica comercial y operativa de los últimos 30 días (`OWNER`)
+      description: Horas pico expresadas en **`America/Caracas` (UTC-4 fijo)**. Sin PII de huéspedes.
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/HotelIdParam'
+      responses:
+        '200':
+          description: KPIs de ingresos, RevPAR, ocupación, Zero-Click y horas pico VET
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HotelAnalytics'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/saas/hotels/{hotelId}/export.csv:
+    get:
+      tags: [SaaS & Analytics]
+      operationId: exportHotelCsv
+      summary: Exportación contable / SENIAT en CSV UTF-8 BOM (`UTC-4`, sin PII)
+      description: |
+        Requiere rol `OWNER`. Devuelve un CSV con:
+        - Codificación **UTF-8 con BOM** (`\uFEFF`) y separador CRLF (`\r\n`) compatible con Excel/LibreOffice.
+        - Fechas en **`America/Caracas` (UTC-4 fijo)** formato `YYYY-MM-DD HH:mm:ss`.
+        - **Cero PII de huéspedes** (sin nombres, cédulas ni teléfonos).
+        - **Neutralización contra inyección de fórmulas CSV** (prefija `'` si una celda empieza con `=`, `+`, `-`, `@`, `\t` o `\r`).
+        - Cabeceras `X-Content-Type-Options: nosniff` y `Cache-Control: no-store`.
+        - Columnas exactas: `tipo_registro`, `fecha_hora_vet`, `id_registro`, `id_reserva`, `categoria`, `habitacion`,
+          `tipo_habitacion`, `estado`, `duracion_horas`, `check_in_vet`, `check_out_vet`, `metodo_pago`,
+          `referencia_bancaria`, `monto_usd`, `tasa_bcv`, `monto_ves`, `verificacion`.
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/HotelIdParam'
+        - name: days
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 365
+            default: 30
+          description: Ventana en días hacia atrás (clamped a `1..365`, default `30`).
+      responses:
+        '200':
+          description: Archivo CSV descargable
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+                example: attachment; filename="staypass-11111111-1111-4111-8111-111111111111-30d-2026-12-23.csv"
+            X-Content-Type-Options:
+              schema:
+                type: string
+                const: nosniff
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            text/csv:
+              schema:
+                type: string
+              example: |
+                tipo_registro,fecha_hora_vet,id_registro,id_reserva,categoria,habitacion,tipo_habitacion,estado,duracion_horas,check_in_vet,check_out_vet,metodo_pago,referencia_bancaria,monto_usd,tasa_bcv,monto_ves,verificacion
+                PAGO_APROBADO,2026-12-23 01:45:12,33333333-3333-4333-8333-333333333333,22222222-2222-4222-8222-222222222222,STAY,101,SUITE,APPROVED,4,2026-12-23 01:40:00,2026-12-23 05:40:00,PAGO_MOVIL,00984512,20.00,50.0000,1000.00,AUTO
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/saas/hotels/{hotelId}/subscription:
+    get:
+      tags: [SaaS & Analytics]
+      operationId: getHotelSubscription
+      summary: Estado de suscripción SaaS del hotel (`OWNER`)
+      description: 'Si no existe fila persistida en `subscriptions`, hace fallback a trial `starter` de 14 días (`persisted: false`).'
+      security:
+        - bearerJwt: []
+      parameters:
+        - $ref: '#/components/parameters/HotelIdParam'
+      responses:
+        '200':
+          description: Suscripción actual o trial starter por defecto
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  # ── Internal ─────────────────────────────────────────────────────────────────
+  /api/v1/internal/cron:
+    post:
+      tags: [Internal]
+      operationId: runScheduledJobs
+      summary: Disparador de jobs programados para entornos serverless
+      description: |
+        Ejecuta: liberación de reservas impagas (`>PAYMENT_HOLD_MINUTES`), expiración de estadías vencidas (pasa a `CLEANING`),
+        auto-liberación de habitaciones en `CLEANING` tras `30 min`, limpieza de OTPs (`>24h`) y refresh tokens (`>30d`).
+        Acepta `x-cron-secret: <CRON_SECRET>` o `Authorization: Bearer <CRON_SECRET>`.
+      security:
+        - cronSecret: []
+      responses:
+        '200':
+          description: Jobs ejecutados
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, executedAt, expiredUnpaidReservations, expiredActiveStays, autoReleasedCleaningRooms]
+                properties:
+                  ok:
+                    type: boolean
+                  executedAt:
+                    type: string
+                    format: date-time
+                  expiredUnpaidReservations:
+                    type: integer
+                  expiredActiveStays:
+                    type: integer
+                  autoReleasedCleaningRooms:
+                    type: integer
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+components:
+  securitySchemes:
+    bearerJwt:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT HS256 con claims `{ id, role, fullName }` (y `hotelId` para `CLEANING`/`RECEPTIONIST`).
+    hotelBridgeToken:
+      type: apiKey
+      in: header
+      name: x-hotel-bridge-token
+      description: HMAC-SHA256 (64 hex) por hotel derivado de `PAGO_MOVIL_WEBHOOK_SECRET` con prefijo `bdv-bridge:<hotelId>`.
+    hotelIotToken:
+      type: apiKey
+      in: header
+      name: x-hotel-iot-token
+      description: HMAC-SHA256 (64 hex) por hotel derivado de `QR_SECRET_KEY` con prefijo `iot-faac:<hotelId>`. Separado del bridge bancario.
+    webhookSecret:
+      type: apiKey
+      in: header
+      name: x-webhook-secret
+      description: Secreto global `PAGO_MOVIL_WEBHOOK_SECRET` validado en tiempo constante.
+    cronSecret:
+      type: apiKey
+      in: header
+      name: x-cron-secret
+      description: 'Secreto `CRON_SECRET` para disparos de cron serverless (también se admite como `Authorization: Bearer <CRON_SECRET>`).'
+
+  parameters:
+    IdParam:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    HotelIdParam:
+      name: hotelId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    PaymentIdParam:
+      name: paymentId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    IcalKeyParam:
+      name: key
+      in: query
+      required: false
+      description: Token HMAC-SHA256 truncado a 32 hex (`HMAC(QR_SECRET_KEY, "ical-feed:<hotelId>")`). Obligatorio en producción.
+      schema:
+        type: string
+        pattern: '^[0-9a-fA-F]{32}$'
+
+  responses:
+    BadRequest:
+      description: Solicitud inválida para el estado actual del recurso
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: Credenciales ausentes, inválidas o expiradas
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: Rol o propietario sin permiso sobre el recurso
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Recurso no encontrado
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    ValidationError:
+      description: Error de validación Zod
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    TooManyRequests:
+      description: Límite de peticiones excedido (`@fastify/rate-limit`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            statusCode: 429
+            error: Too Many Requests
+            message: Has superado el límite de peticiones. Intenta en un momento.
+
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        statusCode:
+          type: integer
+          example: 422
+        error:
+          type: string
+          example: Validation Error
+        message:
+          type: string
+          example: Datos inválidos
+        details:
+          type: array
+          description: Lista de issues de Zod cuando `error === "Validation Error"`.
+          items:
+            type: object
+            additionalProperties: true
+
+    MessageResponse:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+
+    VenezuelaPhone:
+      type: string
+      pattern: '^\+58[0-9]{10}$'
+      example: '+584121234567'
+
+    VenezuelaCedula:
+      type: string
+      pattern: '^[VEve]-?\d{6,8}$'
+      description: Se normaliza a mayúsculas con guion (`V-12345678` o `E-12345678`).
+      example: V-24567890
+
+    VenezuelaBankCode:
+      type: string
+      enum:
+        - '0102'
+        - '0104'
+        - '0105'
+        - '0108'
+        - '0114'
+        - '0115'
+        - '0116'
+        - '0128'
+        - '0134'
+        - '0137'
+        - '0138'
+        - '0146'
+        - '0151'
+        - '0156'
+        - '0157'
+        - '0163'
+        - '0166'
+        - '0168'
+        - '0169'
+        - '0171'
+        - '0172'
+        - '0174'
+        - '0175'
+        - '0177'
+        - '0191'
+      example: '0102'
+
+    OtpPurpose:
+      type: string
+      enum: [PHONE_VERIFICATION, LOGIN, PASSWORD_RESET]
+
+    PaymentGateway:
+      type: string
+      enum: [PAGO_MOVIL, ZELLE, BINANCE_PAY, CASH]
+
+    PaymentStatus:
+      type: string
+      enum: [PENDING, PENDING_REVIEW, APPROVED, FAILED, REFUNDED]
+
+    ReservationStatus:
+      type: string
+      enum: [PENDING_PAYMENT, PAYMENT_PENDING_REVIEW, ACTIVE, COMPLETED, CANCELLED, EXPIRED]
+
+    RoomStatus:
+      type: string
+      enum: [AVAILABLE, OCCUPIED, CLEANING, MAINTENANCE, DISABLED]
+
+    RoomType:
+      type: string
+      enum: [STANDARD, DELUXE, SUITE, PREMIUM]
+
+    TokenPairResponse:
+      type: object
+      required: [accessToken, refreshToken]
+      properties:
+        accessToken:
+          type: string
+        refreshToken:
+          type: string
+          format: uuid
+
+    GuestRegisterRequest:
+      type: object
+      required: [fullName, phone, cedula, paymentBank, password]
+      properties:
+        fullName:
+          type: string
+          minLength: 3
+          maxLength: 100
+        phone:
+          $ref: '#/components/schemas/VenezuelaPhone'
+        cedula:
+          $ref: '#/components/schemas/VenezuelaCedula'
+        paymentBank:
+          $ref: '#/components/schemas/VenezuelaBankCode'
+        paymentPhone:
+          $ref: '#/components/schemas/VenezuelaPhone'
+        paymentCedula:
+          $ref: '#/components/schemas/VenezuelaCedula'
+        password:
+          type: string
+          minLength: 8
+          maxLength: 100
+          description: Mínimo 8 caracteres, al menos 1 mayúscula y 1 número.
+
+    OwnerRegisterRequest:
+      type: object
+      required: [fullName, email, phone, cedula, password]
+      properties:
+        fullName:
+          type: string
+          minLength: 3
+          maxLength: 100
+        email:
+          type: string
+          format: email
+        phone:
+          $ref: '#/components/schemas/VenezuelaPhone'
+        cedula:
+          $ref: '#/components/schemas/VenezuelaCedula'
+        password:
+          type: string
+          minLength: 10
+          maxLength: 100
+          description: Mínimo 10 caracteres, al menos 1 mayúscula, 1 número y 1 carácter especial.
+
+    MaskedPaymentProfile:
+      type: object
+      properties:
+        bankCode:
+          $ref: '#/components/schemas/VenezuelaBankCode'
+        bankName:
+          type: ['string', 'null']
+          example: Banco de Venezuela
+        cedulaMasked:
+          type: string
+          example: '******7890'
+        phoneMasked:
+          type: string
+          example: '*********4567'
+
+    GuestProfile:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        fullName:
+          type: string
+        phone:
+          type: string
+        cedula:
+          type: ['string', 'null']
+        isVerified:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+        paymentProfile:
+          oneOf:
+            - $ref: '#/components/schemas/MaskedPaymentProfile'
+            - type: 'null'
+
+    HotelPaymentInfo:
+      type: object
+      required: [bank, phone, idNumber]
+      properties:
+        bank:
+          type: string
+          minLength: 4
+          maxLength: 4
+          example: '0102'
+        bankName:
+          type: string
+          example: Banco de Venezuela
+        phone:
+          type: string
+          minLength: 10
+          maxLength: 20
+          example: '04121234567'
+        idNumber:
+          type: string
+          minLength: 5
+          maxLength: 25
+          example: J-40123456-7
+        holderName:
+          type: string
+          example: Inversiones El Ávila C.A.
+        fallbackExchangeRate:
+          type: number
+          exclusiveMinimum: 0
+          example: 50.0
+
+    HotelUpsertRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 2
+          maxLength: 100
+        address:
+          type: string
+          minLength: 5
+        city:
+          type: string
+          minLength: 2
+        phone:
+          type: string
+        description:
+          type: string
+        coverPhoto:
+          type: ['string', 'null']
+        photos:
+          type: array
+          maxItems: 12
+          items:
+            type: string
+        latitude:
+          type: number
+        longitude:
+          type: number
+        paymentInfo:
+          $ref: '#/components/schemas/HotelPaymentInfo'
+
+    PublicHotelListItem:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        slug:
+          type: string
+        address:
+          type: string
+        city:
+          type: string
+        latitude:
+          type: number
+          example: 10.4806
+        longitude:
+          type: number
+          example: -66.9036
+        coverPhoto:
+          type: ['string', 'null']
+        photos:
+          type: array
+          items:
+            type: string
+        description:
+          type: ['string', 'null']
+        rating:
+          type: ['number', 'null']
+        reviewsCount:
+          type: integer
+        faacEnabled:
+          type: boolean
+        rooms:
+          type: array
+          items:
+            $ref: '#/components/schemas/Room'
+
+    FaacConfig:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+          default: true
+        model:
+          type: string
+          example: FAAC 615 BPR / Placa E615
+        entryDeviceId:
+          type: string
+          example: faac-entrada-1
+        exitDeviceId:
+          type: string
+          example: faac-salida-1
+        contactType:
+          type: string
+          example: NO (OPEN-A + GND)
+        pulseDurationMs:
+          type: integer
+          minimum: 200
+          maximum: 10000
+          example: 1000
+        exitGraceMinutes:
+          type: integer
+          minimum: 0
+          maximum: 120
+          example: 15
+        relayWebhookUrl:
+          type: string
+          maxLength: 250
+          description: En producción debe ser `https://` público (validación anti-SSRF).
+
+    RoomServiceMenuItem:
+      type: object
+      required: [id, name, priceUsd]
+      properties:
+        id:
+          type: string
+          maxLength: 60
+          example: combo-snacks
+        name:
+          type: string
+          maxLength: 100
+          example: Combo Snacks Nocturno
+        category:
+          type: string
+          default: SNACKS
+          example: SNACKS
+        priceUsd:
+          type: number
+          exclusiveMinimum: 0
+          example: 8
+        description:
+          type: string
+          maxLength: 200
+        available:
+          type: boolean
+          default: true
+
+    Room:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        hotelId:
+          type: string
+          format: uuid
+        name:
+          type: string
+          example: '101'
+        description:
+          type: ['string', 'null']
+        type:
+          $ref: '#/components/schemas/RoomType'
+        floorNumber:
+          type: integer
+          example: 1
+        pricePerHour:
+          type: number
+          example: 5.0
+        pricePerNight:
+          type: number
+          example: 35.0
+        currency:
+          type: string
+          example: USD
+        amenities:
+          type: array
+          items:
+            type: string
+        photos:
+          type: array
+          items:
+            type: string
+        maxGuests:
+          type: integer
+          example: 2
+        status:
+          $ref: '#/components/schemas/RoomStatus'
+        sortOrder:
+          type: integer
+
+    RoomCreateRequest:
+      type: object
+      required: [hotelId, name, pricePerHour, pricePerNight]
+      properties:
+        hotelId:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 50
+        description:
+          type: string
+        type:
+          $ref: '#/components/schemas/RoomType'
+          default: STANDARD
+        floorNumber:
+          type: integer
+          minimum: 1
+          default: 1
+        pricePerHour:
+          type: number
+          exclusiveMinimum: 0
+        pricePerNight:
+          type: number
+          exclusiveMinimum: 0
+        currency:
+          type: string
+          default: USD
+        amenities:
+          type: array
+          items:
+            type: string
+        photos:
+          type: array
+          maxItems: 12
+          items:
+            type: string
+        maxGuests:
+          type: integer
+          minimum: 1
+          maximum: 10
+          default: 2
+        sortOrder:
+          type: integer
+          default: 0
+
+    RoomUpdateRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 50
+        description:
+          type: string
+        type:
+          $ref: '#/components/schemas/RoomType'
+        floorNumber:
+          type: integer
+          minimum: 1
+        pricePerHour:
+          type: number
+          exclusiveMinimum: 0
+        pricePerNight:
+          type: number
+          exclusiveMinimum: 0
+        currency:
+          type: string
+        amenities:
+          type: array
+          items:
+            type: string
+        photos:
+          type: array
+          maxItems: 12
+          items:
+            type: string
+        maxGuests:
+          type: integer
+          minimum: 1
+          maximum: 10
+        sortOrder:
+          type: integer
+
+    ReservationInitResponse:
+      type: object
+      properties:
+        reservationId:
+          type: string
+          format: uuid
+        parentReservationId:
+          type: string
+          format: uuid
+        isExtension:
+          type: boolean
+        extraHours:
+          type: integer
+        paymentId:
+          type: string
+          format: uuid
+        totalAmount:
+          type: number
+          example: 20.0
+        currency:
+          type: string
+          example: USD
+        amountVes:
+          type: number
+          description: Monto exacto en Bolívares con céntimos únicos (`+0.01..+0.99`) si hay pagos simultáneos en el hotel.
+          example: 1000.01
+        exchangeRate:
+          type: number
+          example: 50.0
+        paymentExpiresAt:
+          type: string
+          format: date-time
+        receptorPagoMovil:
+          $ref: '#/components/schemas/HotelPaymentInfo'
+        checkIn:
+          type: string
+          format: date-time
+        checkOut:
+          type: string
+          format: date-time
+        message:
+          type: string
+
+    BdvWebhookPayload:
+      type: object
+      required: [hotelId]
+      description: |
+        Payload aceptado por `POST /api/v1/payments/webhook/bdv-notification`.
+        Proveer `rawText` (para extracción multi-banco `0102`/`0134`/`0105`/`0108`/`0191` + fallback Gemini) o campos estructurados (`amountVes` + `reference`).
+      properties:
+        hotelId:
+          type: string
+          format: uuid
+        rawText:
+          type: string
+          example: 'PagomovilBDV recibido por Bs. 1.000,00 del 0412-1234567 (0102) CI V-24567890 Ref: 00984512'
+        amountVes:
+          type: number
+          exclusiveMinimum: 0
+          example: 1000.0
+        reference:
+          type: string
+          example: '00984512'
+        payerPhone:
+          type: string
+          example: '+584121234567'
+        payerCedula:
+          type: string
+          example: V-24567890
+        payerBank:
+          $ref: '#/components/schemas/VenezuelaBankCode'
+        concept:
+          type: string
+          description: Campo no confiable; jamás se usa para extraer monto ni referencia.
+        source:
+          type: string
+          enum: [SIMULATED, BDV_NOTIFICATION]
+          default: BDV_NOTIFICATION
+          description: En producción `SIMULATED` retorna `403`.
+
+    BdvWebhookResponse:
+      type: object
+      required: [bankEventId, amountVes, reference, usedAiFallback, reconciliation]
+      properties:
+        bankEventId:
+          type: string
+          format: uuid
+        amountVes:
+          type: number
+          example: 1000.0
+        reference:
+          type: string
+          example: '00984512'
+        usedAiFallback:
+          type: boolean
+        reconciliation:
+          type: ['object', 'null']
+          additionalProperties: true
+          example:
+            matched: true
+            status: APPROVED
+            bankEventId: 44444444-4444-4444-8444-444444444444
+            reservationId: 22222222-2222-4222-8222-222222222222
+            zeroClick: true
+
+    BdvBridgeHeartbeatRequest:
+      type: object
+      required: [hotelId]
+      properties:
+        hotelId:
+          type: string
+          format: uuid
+        pendingQueueCount:
+          type: integer
+          minimum: 0
+          default: 0
+        forwardedCount:
+          type: integer
+          minimum: 0
+          default: 0
+        version:
+          type: string
+          maxLength: 64
+          default: '2.0'
+
+    BdvBridgeStatusResponse:
+      type: object
+      required: [hotelId, online, lastHeartbeatAt, pendingQueueCount, forwardedCount, version, latencySec]
+      properties:
+        hotelId:
+          type: string
+          format: uuid
+        online:
+          type: boolean
+        lastHeartbeatAt:
+          type: ['string', 'null']
+          format: date-time
+        pendingQueueCount:
+          type: integer
+        forwardedCount:
+          type: integer
+        version:
+          type: ['string', 'null']
+        latencySec:
+          type: ['integer', 'null']
+
+    FaacPulsePayload:
+      type: object
+      properties:
+        controller:
+          type: string
+          const: FAAC
+        model:
+          type: string
+          example: FAAC 615 BPR / Placa E615
+        direction:
+          type: string
+          enum: [ENTRY, EXIT]
+        deviceId:
+          type: string
+          example: faac-entrada-1
+        contact:
+          type: string
+          example: NO (OPEN-A + GND)
+        pulseDurationMs:
+          type: integer
+          example: 1000
+        roomName:
+          type: ['string', 'null']
+          example: '101'
+        triggeredBy:
+          type: string
+          example: QR_TOTEM
+        triggeredAt:
+          type: string
+          format: date-time
+
+    AccessValidateRequest:
+      type: object
+      required: [token]
+      properties:
+        token:
+          type: string
+          minLength: 10
+          maxLength: 256
+          description: Token HMAC-SHA256 de 180 bytes emitido por `GET /api/v1/access/qr/{reservationId}`.
+        deviceId:
+          type: string
+          maxLength: 80
+          example: faac-entrada-1
+        hotelId:
+          type: string
+          format: uuid
+          description: Obligatorio en producción (aquí o en header `x-hotel-id`).
+
+    AccessValidateResponse:
+      type: object
+      required: [allowed, message]
+      properties:
+        allowed:
+          type: boolean
+        message:
+          type: string
+        reservationId:
+          type: string
+          format: uuid
+        hotelName:
+          type: string
+        roomName:
+          type: string
+        expectedRoom:
+          type: string
+        deviceId:
+          type: ['string', 'null']
+        accessZone:
+          type: string
+          enum: [FAAC_ENTRY, FAAC_EXIT, GARAGE_GATE, ROOM_DOOR]
+        isBarrier:
+          type: boolean
+        usedExitGrace:
+          type: boolean
+        faacPulse:
+          oneOf:
+            - $ref: '#/components/schemas/FaacPulsePayload'
+            - type: 'null'
+        usedCount:
+          type: integer
+        maxUses:
+          type: integer
+        validUntil:
+          type: string
+          format: date-time
+
+    IotHeartbeatRequest:
+      type: object
+      required: [hotelId, deviceId]
+      properties:
+        hotelId:
+          type: string
+          format: uuid
+        deviceId:
+          type: string
+          minLength: 2
+          maxLength: 80
+          example: faac-entrada-1
+        zone:
+          type: string
+          maxLength: 40
+          example: FAAC_ENTRY
+        firmware:
+          type: string
+          maxLength: 60
+          example: ESP32-StayPass-FAAC-1.2.0
+        rssiDbm:
+          type: number
+          example: -48
+        opticalReader:
+          type: string
+          maxLength: 60
+          example: GM65_UART_READY
+        safePhotocell:
+          type: string
+          maxLength: 40
+          example: CLEAR
+        relayState:
+          type: string
+          maxLength: 40
+          example: OPEN_NO
+        uptimeSec:
+          type: number
+          minimum: 0
+          example: 3640
+        emulated:
+          type: boolean
+          default: false
+
+    IotDevice:
+      type: object
+      properties:
+        hotelId:
+          type: string
+          format: uuid
+        deviceId:
+          type: string
+          example: faac-entrada-1
+        zone:
+          type: string
+        firmware:
+          type: string
+        rssiDbm:
+          type: number
+        opticalReader:
+          type: string
+        safePhotocell:
+          type: string
+        relayState:
+          type: string
+        uptimeSec:
+          type: number
+        ip:
+          type: ['string', 'null']
+        emulated:
+          type: boolean
+        pulseCount:
+          type: integer
+        lastPulseAt:
+          type: ['string', 'null']
+          format: date-time
+        lastLatencyMs:
+          type: ['number', 'null']
+        lastSeenAt:
+          type: string
+          format: date-time
+        online:
+          type: boolean
+          description: '`true` si el último heartbeat fue hace `<= 45 s`.'
+        secondsSinceHeartbeat:
+          type: integer
+
+    OfflineSyncRequest:
+      type: object
+      required: [hotelId, deviceId, events]
+      properties:
+        hotelId:
+          type: string
+          format: uuid
+        deviceId:
+          type: string
+          minLength: 1
+          maxLength: 80
+          example: faac-entrada-1
+        events:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: object
+            required: [token, timestamp, granted]
+            properties:
+              token:
+                type: string
+                minLength: 10
+                maxLength: 256
+                description: Token HMAC-SHA256 (180 bytes en StayPass; el búfer ESP32 reserva 196 bytes).
+              timestamp:
+                oneOf:
+                  - type: string
+                    maxLength: 64
+                  - type: number
+                    minimum: 0
+                description: Marca ISO-8601 o milisegundos monotónicos desde arranque del ESP32.
+              granted:
+                type: boolean
+              reason:
+                type: string
+                maxLength: 120
+                example: offline_local_validation
+
+    CleaningBoardResponse:
+      type: object
+      description: Vista operativa sin montos, referencias bancarias ni PII del huésped.
+      properties:
+        hotel:
+          type: object
+          properties:
+            id:
+              type: string
+              format: uuid
+            name:
+              type: string
+        summary:
+          type: object
+          properties:
+            cleaningCount:
+              type: integer
+            availableCount:
+              type: integer
+            occupiedCount:
+              type: integer
+            maintenanceCount:
+              type: integer
+            expiringSoonCount:
+              type: integer
+            pendingDeliveriesCount:
+              type: integer
+        rooms:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+                format: uuid
+              name:
+                type: string
+              type:
+                $ref: '#/components/schemas/RoomType'
+              floorNumber:
+                type: integer
+              status:
+                $ref: '#/components/schemas/RoomStatus'
+              minutesRemaining:
+                type: ['integer', 'null']
+              expiringSoon:
+                type: boolean
+              updatedAt:
+                type: string
+                format: date-time
+        dirtyRooms:
+          type: array
+          items:
+            type: object
+        availableRooms:
+          type: array
+          items:
+            type: object
+        occupiedRooms:
+          type: array
+          items:
+            type: object
+        maintenanceRooms:
+          type: array
+          items:
+            type: object
+        expiringSoon:
+          type: array
+          items:
+            type: object
+        pendingDeliveries:
+          type: array
+          items:
+            type: object
+
+    OwnerDashboardResponse:
+      type: object
+      description: Vista del propietario sin PII de huéspedes; incluye tokens HMAC separados por dominio.
+      properties:
+        hotel:
+          type: object
+          properties:
+            id:
+              type: string
+              format: uuid
+            name:
+              type: string
+            slug:
+              type: string
+            bdvBridgeToken:
+              type: string
+              pattern: '^[0-9a-f]{64}$'
+            iotHardwareToken:
+              type: string
+              pattern: '^[0-9a-f]{64}$'
+            icalFeedToken:
+              type: string
+              pattern: '^[0-9a-f]{32}$'
+            icalFeedUrl:
+              type: string
+              format: uri
+            currentExchangeRate:
+              type: ['number', 'null']
+            faac:
+              $ref: '#/components/schemas/FaacConfig'
+            roomServiceMenu:
+              type: array
+              items:
+                $ref: '#/components/schemas/RoomServiceMenuItem'
+            cleaningStaff:
+              type: array
+              items:
+                type: object
+            receptionStaff:
+              type: array
+              items:
+                type: object
+            rating:
+              type: ['number', 'null']
+            reviewsCount:
+              type: integer
+            reviews:
+              type: array
+              items:
+                $ref: '#/components/schemas/ReviewPublic'
+        iotDevices:
+          type: array
+          items:
+            $ref: '#/components/schemas/IotDevice'
+        metrics:
+          type: object
+          properties:
+            totalRooms:
+              type: integer
+            availableRooms:
+              type: integer
+            occupiedRooms:
+              type: integer
+            cleaningRooms:
+              type: integer
+            expiringSoonRooms:
+              type: integer
+            pendingDeliveriesCount:
+              type: integer
+            revenueTodayUsd:
+              type: number
+            revenueTodayVes:
+              type: number
+            approvedCountToday:
+              type: integer
+            revenueMonthUsd:
+              type: number
+            revenueMonthVes:
+              type: number
+            pendingReviewCount:
+              type: integer
+        rooms:
+          type: array
+          items:
+            type: object
+        pendingDeliveries:
+          type: array
+          items:
+            type: object
+        recentAccessLogs:
+          type: array
+          items:
+            type: object
+        recentBankEvents:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+                format: uuid
+              hotelId:
+                type: string
+                format: uuid
+              source:
+                type: string
+                enum:
+                  - SIMULATED
+                  - BDV_NOTIFICATION
+                  - BANESCO_NOTIFICATION
+                  - MERCANTIL_NOTIFICATION
+                  - PROVINCIAL_NOTIFICATION
+                  - BNC_NOTIFICATION
+                  - BANK_API_WEBHOOK
+              amountVes:
+                type: number
+              reference:
+                type: string
+              payerPhoneMasked:
+                type: ['string', 'null']
+                example: '*********4567'
+              payerBank:
+                type: ['string', 'null']
+              receivedAt:
+                type: string
+                format: date-time
+              matchedPaymentId:
+                type: ['string', 'null']
+                format: uuid
+        recentReservations:
+          type: array
+          items:
+            type: object
+
+    ReviewPublic:
+      type: object
+      properties:
+        id:
+          type: string
+        guestName:
+          type: string
+          const: Huésped verificado
+        rating:
+          type: integer
+          minimum: 1
+          maximum: 5
+        tags:
+          type: array
+          items:
+            type: string
+        comment:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+
+    SaasPlan:
+      type: object
+      required:
+        - id
+        - name
+        - monthlyUsd
+        - pricePerExtraRoomUsd
+        - includedRooms
+        - recommendedFor
+        - hardwareRequired
+        - directBookingCommissionPct
+        - marketplaceDiscoveryCommissionPct
+        - features
+      properties:
+        id:
+          type: string
+          enum: [starter, pro, enterprise]
+        name:
+          type: string
+          example: Pro Autónoma
+        badge:
+          type: ['string', 'null']
+          example: Más Popular
+        monthlyUsd:
+          type: number
+          example: 89
+        pricePerExtraRoomUsd:
+          type: number
+          example: 3.5
+        includedRooms:
+          type: integer
+          example: 35
+        recommendedFor:
+          type: string
+        hardwareRequired:
+          type: boolean
+        directBookingCommissionPct:
+          type: number
+          example: 0
+        marketplaceDiscoveryCommissionPct:
+          type: number
+          example: 8
+        features:
+          type: array
+          items:
+            type: string
+
+    RoiProjection:
+      type: object
+      properties:
+        inputs:
+          type: object
+          properties:
+            rooms:
+              type: integer
+            avgRateUsd:
+              type: number
+            turnsPerDay:
+              type: number
+            cashLeakagePct:
+              type: number
+            staffSalaryMonthlyUsd:
+              type: number
+            lanes:
+              type: integer
+        recommendedPlan:
+          type: string
+          enum: [starter, pro, enterprise]
+        recommendedPlanName:
+          type: string
+        monthlyStays:
+          type: integer
+        monthlyGrossUsd:
+          type: number
+        breakdown:
+          type: object
+          properties:
+            recoveredLeakageUsd:
+              type: number
+            rotationLiftUsd:
+              type: number
+            laborSavingsUsd:
+              type: number
+            totalMonthlyBenefitUsd:
+              type: number
+            softwareMonthlyUsd:
+              type: number
+            haasMonthlyUsd:
+              type: number
+            totalStayPassMonthlyUsd:
+              type: number
+        netMonthlyGainUsd:
+          type: number
+        roiMultiple:
+          type: number
+        paybackDays:
+          type: integer
+        disclaimer:
+          type: string
+
+    HotelAnalytics:
+      type: object
+      properties:
+        hotelId:
+          type: string
+          format: uuid
+        hotelName:
+          type: string
+        windowDays:
+          type: integer
+          const: 30
+        totalRooms:
+          type: integer
+        revenue30dUsd:
+          type: number
+        revenue30dVes:
+          type: number
+        revParDailyUsd:
+          type: number
+        occupancyPct:
+          type: number
+        staysCount:
+          type: integer
+        extensionCount:
+          type: integer
+        roomServiceCount:
+          type: integer
+        roomServiceAttachRatePct:
+          type: number
+        avgStayHours:
+          type: number
+        approvedPaymentsCount:
+          type: integer
+        autoVerifiedCount:
+          type: integer
+        zeroClickCount:
+          type: integer
+        autoReconciliationPct:
+          type: number
+        estimatedHoursSaved:
+          type: number
+        topRooms:
+          type: array
+          items:
+            type: object
+            properties:
+              roomName:
+                type: string
+              revenueUsd:
+                type: number
+        peakHoursVet:
+          type: array
+          description: Top 3 horas pico en zona horaria `America/Caracas` (UTC-4).
+          items:
+            type: object
+            properties:
+              hour:
+                type: integer
+                minimum: 0
+                maximum: 23
+              count:
+                type: integer
+
+    SubscriptionResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        hotelId:
+          type: string
+          format: uuid
+        hotelName:
+          type: string
+        persisted:
+          type: boolean
+        status:
+          type: string
+          enum: [TRIALING, ACTIVE, PAST_DUE, PAUSED, CANCELLED, EXPIRED]
+        billingCycle:
+          type: string
+          enum: [MONTHLY, QUARTERLY, ANNUAL]
+        currency:
+          type: string
+          example: USD
+        planId:
+          type: string
+          example: starter
+        plan:
+          oneOf:
+            - $ref: '#/components/schemas/SaasPlan'
+            - type: 'null'
+        currentRoomsCount:
+          type: integer
+        includedRoomsSnapshot:
+          type: integer
+        extraRoomsCount:
+          type: integer
+        monthlyAmountUsd:
+          type: number
+        haasAddonId:
+          type: ['string', 'null']
+        haasLanes:
+          type: integer
+        haasUpfrontUsd:
+          type: number
+        haasMonthlyUsd:
+          type: number
+        trialEndsAt:
+          type: ['string', 'null']
+          format: date-time
+        currentPeriodStart:
+          type: string
+          format: date-time
+        currentPeriodEnd:
+          type: string
+          format: date-time
+        cancelledAt:
+          type: ['string', 'null']
+          format: date-time

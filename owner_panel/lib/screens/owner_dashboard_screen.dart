@@ -8,6 +8,7 @@ import '../core/bdv_bridge_service.dart';
 import '../core/owner_api.dart';
 import '../core/owner_theme.dart';
 import '../core/smart_photo.dart';
+import 'dashboard/widgets/saas_billing_card.dart';
 
 class OwnerDashboardScreen extends StatefulWidget {
   final OwnerApiClient api;
@@ -74,6 +75,13 @@ class _OwnerDashboardScreenState extends State<OwnerDashboardScreen>
   bool _savingFaac = false;
   bool _testingRelay = false;
   Map<String, dynamic>? _lastRelayDiagnostic;
+
+  // Estado Suscripción SaaS & Analítica ROI
+  Map<String, dynamic>? _saasSubscription;
+  Map<String, dynamic>? _saasAnalytics;
+  bool _loadingSaas = false;
+  bool _exportingCsv = false;
+  String? _saasError;
 
   @override
   void initState() {
@@ -250,6 +258,10 @@ class _OwnerDashboardScreenState extends State<OwnerDashboardScreen>
         _dashboard = data;
         _loading = false;
       });
+
+      if (!silent) {
+        unawaited(_loadSaasSummary());
+      }
     } catch (e) {
       if (mounted && !silent) {
         setState(() {
@@ -257,6 +269,53 @@ class _OwnerDashboardScreenState extends State<OwnerDashboardScreen>
           _loading = false;
         });
       }
+    }
+  }
+
+  Future<void> _loadSaasSummary() async {
+    final hotelId = _selectedHotelId;
+    if (hotelId == null) return;
+
+    setState(() {
+      _loadingSaas = true;
+      _saasError = null;
+    });
+
+    try {
+      final results = await Future.wait([
+        widget.api.fetchHotelSubscription(hotelId),
+        widget.api.fetchHotelAnalytics(hotelId),
+      ]);
+      if (!mounted || _selectedHotelId != hotelId) return;
+      setState(() {
+        _saasSubscription = results[0];
+        _saasAnalytics = results[1];
+        _loadingSaas = false;
+      });
+    } catch (e) {
+      if (!mounted || _selectedHotelId != hotelId) return;
+      setState(() {
+        _saasError = e.toString();
+        _loadingSaas = false;
+      });
+    }
+  }
+
+  Future<void> _exportAccountingCsv() async {
+    final hotelId = _selectedHotelId;
+    if (hotelId == null || _exportingCsv) return;
+
+    setState(() => _exportingCsv = true);
+    try {
+      final csv = await widget.api.fetchAccountingCsv(hotelId, days: 30);
+      await Clipboard.setData(ClipboardData(text: csv));
+      _showSnack(
+        'CSV contable (30 días) copiado al portapapeles (${csv.length} caracteres).',
+      );
+    } catch (e) {
+      _showSnack('No se pudo exportar el CSV contable: $e', isError: true);
+    } finally {
+      if (mounted) setState(() => _exportingCsv = false);
     }
   }
 
@@ -2004,7 +2063,12 @@ const uint32_t RELAY_PULSE_MS = $pulseMs; // Bornera J5: OPEN-A + GND
                               .toList(),
                           onChanged: (val) {
                             if (val != null && val != _selectedHotelId) {
-                              setState(() => _selectedHotelId = val);
+                              setState(() {
+                                _selectedHotelId = val;
+                                _saasSubscription = null;
+                                _saasAnalytics = null;
+                                _saasError = null;
+                              });
                               _connectSseForSelectedHotel();
                               _refreshDashboard();
                             }
@@ -3465,6 +3529,15 @@ const uint32_t RELAY_PULSE_MS = $pulseMs; // Bornera J5: OPEN-A + GND
       child: ListView(
         padding: const EdgeInsets.all(20),
         children: [
+          SaasBillingCard(
+            subscription: _saasSubscription,
+            analytics: _saasAnalytics,
+            loading: _loadingSaas,
+            exportingCsv: _exportingCsv,
+            error: _saasError,
+            onExportCsv: _exportAccountingCsv,
+            onRetry: _loadSaasSummary,
+          ),
           _buildBdvContingencyCard(reservations),
           const Text(
             'Notificaciones Bancarias Recibidas (Banco de Venezuela)',

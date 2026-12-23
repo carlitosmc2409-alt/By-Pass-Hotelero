@@ -508,8 +508,20 @@ class _ReceptionistDashboardScreenState
     await _showRoomStatusSelectorDialog(room);
   }
 
+  String _shortId(String id) => id.length > 6 ? id.substring(0, 6) : id;
+
+  String _roomTypeLabel(Map<String, dynamic> room) {
+    final roomType =
+        (room['type'] ?? room['roomType']?['name'] ?? '').toString();
+    return roomType.isEmpty ? 'Estándar' : roomType;
+  }
+
   Future<void> _handleDeliverOrder(Map<String, dynamic> order) async {
-    final orderId = order['id'].toString();
+    final orderId = (order['orderId'] ?? order['id'] ?? '').toString();
+    if (orderId.isEmpty) {
+      _showSnack('No se encontró el ID del pedido.', isError: true);
+      return;
+    }
     try {
       await widget.api.deliverRoomServiceOrder(orderId);
       _showSnack('Pedido marcado como entregado en pasaplatos.');
@@ -559,8 +571,11 @@ class _ReceptionistDashboardScreenState
         .cast<Map<String, dynamic>>();
     final pendingPayments = ((_boardData?['pendingPayments'] as List<dynamic>?) ?? [])
         .cast<Map<String, dynamic>>();
-    final pendingOrders = ((_boardData?['pendingOrders'] as List<dynamic>?) ?? [])
-        .cast<Map<String, dynamic>>();
+    final pendingOrders =
+        (((_boardData?['pendingOrders'] ?? _boardData?['pendingDeliveries'])
+                    as List<dynamic>?) ??
+                [])
+            .cast<Map<String, dynamic>>();
     final metrics = (_boardData?['metrics'] as Map<String, dynamic>?) ?? {};
 
     return Scaffold(
@@ -841,11 +856,13 @@ class _ReceptionistDashboardScreenState
                                 child: Icon(Icons.flatware_rounded, color: Colors.white),
                               ),
                               title: Text(
-                                '${ord['reservation']?['room']?['name'] ?? 'Suite'} · Orden #${ord['id'].toString().substring(0, 6)}',
+                                '${ord['roomName'] ?? ord['reservation']?['room']?['name'] ?? 'Suite'} · Orden #${_shortId((ord['orderId'] ?? ord['id'] ?? '').toString())}',
                                 style: const TextStyle(fontWeight: FontWeight.bold),
                               ),
                               subtitle: Text(
-                                'Total: \$${ord['totalUsd'] ?? 0} · Estado: ${ord['status']}',
+                                ord['totalUsd'] != null
+                                    ? 'Total: \$${ord['totalUsd']} · Estado: ${ord['deliveryStatus'] ?? ord['status'] ?? 'PENDING'}'
+                                    : 'Estado: ${ord['deliveryStatus'] ?? ord['status'] ?? 'PENDING'}',
                                 style: const TextStyle(fontSize: 12),
                               ),
                               trailing: ElevatedButton.icon(
@@ -899,7 +916,7 @@ class _ReceptionistDashboardScreenState
                               final status = r['status']?.toString() ?? 'AVAILABLE';
                               final color = _getStatusColor(status);
                               final name = r['name'] ?? r['number'] ?? 'Habitación';
-                              final type = r['roomType']?['name'] ?? 'Estándar';
+                              final type = _roomTypeLabel(r);
 
                               return Card(
                                 elevation: 2,

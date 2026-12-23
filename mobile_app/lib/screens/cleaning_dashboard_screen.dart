@@ -162,8 +162,20 @@ class _CleaningDashboardScreenState extends State<CleaningDashboardScreen> {
     }
   }
 
+  String _shortId(String id) => id.length > 6 ? id.substring(0, 6) : id;
+
+  String _roomTypeLabel(Map<String, dynamic> room) {
+    final roomType =
+        (room['type'] ?? room['roomType']?['name'] ?? '').toString();
+    return roomType.isEmpty ? 'Estándar' : roomType;
+  }
+
   Future<void> _handleDeliverOrder(Map<String, dynamic> order) async {
-    final orderId = order['id'].toString();
+    final orderId = (order['orderId'] ?? order['id'] ?? '').toString();
+    if (orderId.isEmpty) {
+      _showSnack('No se encontró el ID del pedido.', isError: true);
+      return;
+    }
     try {
       await widget.api.deliverRoomServiceOrder(orderId);
       _showSnack('Entrega de room service completada en el pasaplatos.');
@@ -432,7 +444,7 @@ class _CleaningDashboardScreenState extends State<CleaningDashboardScreen> {
                                 child: Icon(Icons.room_service_rounded, color: Colors.white),
                               ),
                               title: Text(
-                                '${ord['roomName'] ?? 'Suite'} · Orden #${ord['id'].toString().substring(0, 6)}',
+                                '${ord['roomName'] ?? 'Suite'} · Orden #${_shortId((ord['orderId'] ?? ord['id'] ?? '').toString())}',
                                 style: const TextStyle(fontWeight: FontWeight.bold),
                               ),
                               subtitle: Text(
@@ -480,7 +492,7 @@ class _CleaningDashboardScreenState extends State<CleaningDashboardScreen> {
                                 child: const Icon(Icons.hourglass_top_rounded, color: Colors.orange),
                               ),
                               title: Text(
-                                '${exp['name'] ?? 'Suite'} (${exp['roomType']?['name'] ?? 'Estándar'})',
+                                '${exp['name'] ?? 'Suite'} (${_roomTypeLabel(exp)})',
                                 style: const TextStyle(fontWeight: FontWeight.bold),
                               ),
                               subtitle: const Text(
@@ -597,7 +609,7 @@ class _CleaningDashboardScreenState extends State<CleaningDashboardScreen> {
     final status = room['status'] as String? ?? 'UNKNOWN';
     final roomId = room['id'].toString();
     final roomName = room['name'] ?? room['number'] ?? 'Suite';
-    final typeName = room['roomType']?['name'] ?? room['type'] ?? 'Estándar';
+    final typeName = _roomTypeLabel(room);
     final floor = room['floorNumber'] != null ? 'Piso ${room['floorNumber']}' : null;
     final isUpdating = _updatingRoomId == roomId;
 

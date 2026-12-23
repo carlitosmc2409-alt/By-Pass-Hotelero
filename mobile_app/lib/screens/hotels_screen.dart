@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -8,6 +7,7 @@ import '../core/smart_photo.dart';
 import '../core/theme.dart';
 import '../models/models.dart';
 import 'booking_payment_screen.dart';
+import 'hotels/widgets/live_countdown_text.dart';
 import 'qr_stay_screen.dart';
 import 'room_detail_screen.dart';
 import 'stealth_screen.dart';
@@ -45,28 +45,43 @@ class _HotelsScreenState extends State<HotelsScreen> {
     BankOption(code: '0191', name: 'BNC'),
   ];
 
-  Timer? _clockTimer;
+  bool _lastExpiringSoon = false;
+  Timer? _expiryTimer;
   StreamSubscription<Map<String, dynamic>>? _sseSub;
 
   @override
   void initState() {
     super.initState();
     unawaited(_loadData());
-    _startClock();
+    _startExpiryWatcher();
     _connectRealtime();
   }
 
   @override
   void dispose() {
-    _clockTimer?.cancel();
+    _expiryTimer?.cancel();
     _sseSub?.cancel();
     super.dispose();
   }
 
-  void _startClock() {
-    _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted && _myReservations.any((r) => r.isActive)) {
-        setState(() {});
+  GuestReservationSummary? _findActiveStay() {
+    return _myReservations
+        .where((r) => !r.isRoomService && r.isActive)
+        .firstOrNull;
+  }
+
+  bool _isExpiringSoon(GuestReservationSummary? activeStay) {
+    if (activeStay == null) return false;
+    final mins = activeStay.checkOut.difference(DateTime.now()).inMinutes;
+    return mins <= 15 && mins >= -15;
+  }
+
+  void _startExpiryWatcher() {
+    _expiryTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (!mounted) return;
+      final next = _isExpiringSoon(_findActiveStay());
+      if (next != _lastExpiringSoon) {
+        setState(() => _lastExpiringSoon = next);
       }
     });
   }
@@ -130,6 +145,7 @@ class _HotelsScreenState extends State<HotelsScreen> {
           _profile = results[0] as GuestProfile;
           _hotels = results[1] as List<HotelModel>;
           _myReservations = results[2] as List<GuestReservationSummary>;
+          _lastExpiringSoon = _isExpiringSoon(_findActiveStay());
         });
       }
     } on ApiException catch (e) {
@@ -191,7 +207,7 @@ class _HotelsScreenState extends State<HotelsScreen> {
                 if (ctx.mounted) Navigator.of(ctx).pop();
                 if (mounted) {
                   ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
+                    const SnackBar(
                       content: Text('PIN de camuflaje actualizado correctamente.'),
                     ),
                   );
@@ -331,15 +347,6 @@ class _HotelsScreenState extends State<HotelsScreen> {
     final hh = local.hour.toString().padLeft(2, '0');
     final mm = local.minute.toString().padLeft(2, '0');
     return '$dd/$mo $hh:$mm';
-  }
-
-  String _formatLiveRemaining(DateTime checkOut) {
-    final diff = checkOut.difference(DateTime.now());
-    if (diff.isNegative) return '00:00:00';
-    final hh = diff.inHours.toString().padLeft(2, '0');
-    final mm = diff.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final ss = diff.inSeconds.remainder(60).toString().padLeft(2, '0');
-    return '$hh:$mm:$ss';
   }
 
   Future<void> _openGoogleMaps(HotelModel hotel) async {
@@ -1070,11 +1077,7 @@ class _HotelsScreenState extends State<HotelsScreen> {
     GuestReservationSummary? pendingStay,
   ) {
     final paymentProfile = _profile?.paymentProfile;
-    final remainingMinutes = activeStay != null
-        ? activeStay.checkOut.difference(DateTime.now()).inMinutes
-        : 999;
-    final expiringSoon =
-        activeStay != null && remainingMinutes <= 15 && remainingMinutes >= -15;
+    final expiringSoon = _isExpiringSoon(activeStay);
 
     return RefreshIndicator(
       onRefresh: _loadData,
@@ -1174,16 +1177,24 @@ class _HotelsScreenState extends State<HotelsScreen> {
                           color: AppTheme.surface,
                           borderRadius: BorderRadius.circular(10),
                         ),
-                        child: Text(
-                          '⏱ ${_formatLiveRemaining(activeStay.checkOut)}',
+                        child: LiveCountdownText(
+                          targetTime: activeStay.checkOut,
+                          prefix: '⏱ ',
+                          expiredText: '⏱ 00:00:00',
                           style: TextStyle(
-                            fontFeatures: const [FontFeature.tabularFigures()],
                             fontWeight: FontWeight.w800,
                             fontSize: 13,
                             color: expiringSoon
                                 ? AppTheme.warning
                                 : AppTheme.textPrimary,
                           ),
+                          onExpired: () {
+                            if (!mounted) return;
+                            final next = _isExpiringSoon(_findActiveStay());
+                            if (next != _lastExpiringSoon) {
+                              setState(() => _lastExpiringSoon = next);
+                            }
+                          },
                         ),
                       ),
                     ],

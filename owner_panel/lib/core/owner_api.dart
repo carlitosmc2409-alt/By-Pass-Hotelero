@@ -341,7 +341,7 @@ class OwnerApiClient {
     return controller.stream;
   }
 
-  Future<dynamic> _sendWithRefresh(
+  Future<http.Response> _sendRawWithRefresh(
     Future<http.Response> Function() requestFn, {
     bool allowRefresh = true,
   }) async {
@@ -352,6 +352,17 @@ class OwnerApiClient {
         res = await requestFn().timeout(const Duration(seconds: 20));
       }
     }
+    return res;
+  }
+
+  Future<dynamic> _sendWithRefresh(
+    Future<http.Response> Function() requestFn, {
+    bool allowRefresh = true,
+  }) async {
+    final res = await _sendRawWithRefresh(
+      requestFn,
+      allowRefresh: allowRefresh,
+    );
     return _decode(res);
   }
 
@@ -443,6 +454,56 @@ class OwnerApiClient {
       ),
     );
     return data as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> fetchHotelSubscription(String hotelId) async {
+    final data = await _sendWithRefresh(
+      () => http.get(
+        Uri.parse('$baseUrl/saas/hotels/$hotelId/subscription'),
+        headers: _headers(jsonBody: false),
+      ),
+    );
+    return data as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> fetchHotelAnalytics(String hotelId) async {
+    final data = await _sendWithRefresh(
+      () => http.get(
+        Uri.parse('$baseUrl/saas/hotels/$hotelId/analytics'),
+        headers: _headers(jsonBody: false),
+      ),
+    );
+    return data as Map<String, dynamic>;
+  }
+
+  Future<String> fetchAccountingCsv(
+    String hotelId, {
+    int days = 30,
+  }) async {
+    final res = await _sendRawWithRefresh(
+      () => http.get(
+        Uri.parse('$baseUrl/saas/hotels/$hotelId/export.csv?days=$days'),
+        headers: {
+          ..._headers(jsonBody: false),
+          'Accept': 'text/csv',
+        },
+      ),
+    );
+    if (res.statusCode >= 200 && res.statusCode < 300) {
+      return utf8.decode(res.bodyBytes, allowMalformed: true);
+    }
+    String msg = 'Error HTTP ${res.statusCode}';
+    if (res.body.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map && decoded['message'] != null) {
+          msg = decoded['message'].toString();
+        }
+      } on FormatException {
+        // Ignora cuerpo no JSON en error
+      }
+    }
+    throw OwnerApiException(res.statusCode, msg);
   }
 
   Future<Map<String, dynamic>> fetchCleaningBoard(String hotelId) async {

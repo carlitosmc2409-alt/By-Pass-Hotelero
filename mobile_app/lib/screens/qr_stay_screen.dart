@@ -1,12 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/api_client.dart';
 import '../core/theme.dart';
 import '../models/models.dart';
 import 'booking_payment_screen.dart';
+import 'hotels/widgets/live_countdown_text.dart';
 import 'stealth_screen.dart';
 
 class QrStayScreen extends StatefulWidget {
@@ -33,11 +33,14 @@ class _QrStayScreenState extends State<QrStayScreen> {
   String? _error;
   String? _hardwareFeedback;
   QrAccessData? _qr;
+  String? _cachedQrDataUrl;
+  Uint8List? _cachedQrBytes;
   RoomModel? _roomInfo;
   HotelModel? _hotelInfo;
   List<RoomServiceOrder> _orders = const [];
 
-  Timer? _clockTimer;
+  final ValueNotifier<bool> _lowTimeAlert = ValueNotifier<bool>(false);
+  Timer? _expiryTimer;
   StreamSubscription<Map<String, dynamic>>? _sseSub;
 
   @override
@@ -50,17 +53,34 @@ class _QrStayScreenState extends State<QrStayScreen> {
         }
       }),
     );
-    _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted && _qr != null) setState(() {});
+    _expiryTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      _syncLowTimeAlert();
     });
     _subscribeEvents();
   }
 
   @override
   void dispose() {
-    _clockTimer?.cancel();
+    _expiryTimer?.cancel();
+    _lowTimeAlert.dispose();
     _sseSub?.cancel();
     super.dispose();
+  }
+
+  bool _computeLowTimeAlert() {
+    if (_simulateLowTimeAlert) return true;
+    final qr = _qr;
+    if (qr == null) return false;
+    final remainingMins = qr.validUntil.difference(DateTime.now()).inMinutes;
+    return remainingMins <= 15 && remainingMins >= -15;
+  }
+
+  void _syncLowTimeAlert() {
+    if (!mounted) return;
+    final next = _computeLowTimeAlert();
+    if (_lowTimeAlert.value != next) {
+      _lowTimeAlert.value = next;
+    }
   }
 
   void _subscribeEvents() {
@@ -133,10 +153,15 @@ class _QrStayScreenState extends State<QrStayScreen> {
       }
 
       if (mounted) {
+        if (_cachedQrDataUrl != qr.qrDataUrl) {
+          _cachedQrDataUrl = qr.qrDataUrl;
+          _cachedQrBytes = _decodeQrPng(qr.qrDataUrl);
+        }
         setState(() {
           _qr = qr;
           _orders = orders;
         });
+        _syncLowTimeAlert();
       }
     } on Object catch (e) {
       if (mounted && !silent) {
@@ -216,6 +241,7 @@ class _QrStayScreenState extends State<QrStayScreen> {
 
     if (extended == true && mounted) {
       setState(() => _simulateLowTimeAlert = false);
+      _syncLowTimeAlert();
       await _loadAll();
     }
   }
@@ -566,24 +592,10 @@ class _QrStayScreenState extends State<QrStayScreen> {
     return '$dd/$mo · $hh:$mm';
   }
 
-  String _formatCountdown(DateTime until) {
-    final diff = until.difference(DateTime.now());
-    if (diff.isNegative) return '00:00:00';
-    final hh = diff.inHours.toString().padLeft(2, '0');
-    final mm = diff.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final ss = diff.inSeconds.remainder(60).toString().padLeft(2, '0');
-    return '$hh:$mm:$ss';
-  }
-
   @override
   Widget build(BuildContext context) {
     final qr = _qr;
-    final pngBytes = qr != null ? _decodeQrPng(qr.qrDataUrl) : null;
-    final remainingMins = qr != null
-        ? qr.validUntil.difference(DateTime.now()).inMinutes
-        : 999;
-    final isAlertActive =
-        _simulateLowTimeAlert || (remainingMins <= 15 && remainingMins >= -15);
+    final pngBytes = qr != null ? _cachedQrBytes : null;
 
     return Scaffold(
       appBar: AppBar(
@@ -677,79 +689,88 @@ class _QrStayScreenState extends State<QrStayScreen> {
                               ),
                             ),
                           ],
-                          if (isAlertActive && qr != null) ...[
-                            Container(
-                              padding: const EdgeInsets.all(14),
-                              margin: const EdgeInsets.only(bottom: 14),
-                              decoration: BoxDecoration(
-                                color: AppTheme.warning.withValues(alpha: 0.12),
-                                borderRadius: BorderRadius.circular(16),
-                                border: Border.all(
-                                  color:
-                                      AppTheme.warning.withValues(alpha: 0.45),
-                                ),
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    children: [
-                                      Icon(
-                                        Icons.timer_outlined,
-                                        color: AppTheme.warning,
-                                        size: 19,
-                                      ),
-                                      const SizedBox(width: 8),
-                                      Expanded(
-                                        child: Text(
-                                          'Quedan menos de 15 min de estadía',
-                                          style: TextStyle(
-                                            fontWeight: FontWeight.w800,
-                                            color: AppTheme.warning,
-                                            fontSize: 13.5,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 6),
-                                  Text(
-                                    '¿Deseas quedarte más tiempo? Extiende con un toque o sal con tu vehículo (+15 min de gracia en barrera).',
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: AppTheme.textSecondary,
+                          if (qr != null)
+                            ValueListenableBuilder<bool>(
+                              valueListenable: _lowTimeAlert,
+                              builder: (context, isAlertActive, _) {
+                                if (!isAlertActive) {
+                                  return const SizedBox.shrink();
+                                }
+                                return Container(
+                                  padding: const EdgeInsets.all(14),
+                                  margin: const EdgeInsets.only(bottom: 14),
+                                  decoration: BoxDecoration(
+                                    color:
+                                        AppTheme.warning.withValues(alpha: 0.12),
+                                    borderRadius: BorderRadius.circular(16),
+                                    border: Border.all(
+                                      color: AppTheme.warning
+                                          .withValues(alpha: 0.45),
                                     ),
                                   ),
-                                  const SizedBox(height: 10),
-                                  Row(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
                                     children: [
-                                      Expanded(
-                                        child: ElevatedButton(
-                                          style: ElevatedButton.styleFrom(
-                                            minimumSize: const Size(0, 40),
+                                      Row(
+                                        children: [
+                                          Icon(
+                                            Icons.timer_outlined,
+                                            color: AppTheme.warning,
+                                            size: 19,
                                           ),
-                                          onPressed: () =>
-                                              _openExtendFlow(quickHours: 1),
-                                          child: const Text('+1 Hora'),
+                                          const SizedBox(width: 8),
+                                          Expanded(
+                                            child: Text(
+                                              'Quedan menos de 15 min de estadía',
+                                              style: TextStyle(
+                                                fontWeight: FontWeight.w800,
+                                                color: AppTheme.warning,
+                                                fontSize: 13.5,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 6),
+                                      Text(
+                                        '¿Deseas quedarte más tiempo? Extiende con un toque o sal con tu vehículo (+15 min de gracia en barrera).',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: AppTheme.textSecondary,
                                         ),
                                       ),
-                                      const SizedBox(width: 10),
-                                      Expanded(
-                                        child: OutlinedButton(
-                                          style: OutlinedButton.styleFrom(
-                                            minimumSize: const Size(0, 40),
+                                      const SizedBox(height: 10),
+                                      Row(
+                                        children: [
+                                          Expanded(
+                                            child: ElevatedButton(
+                                              style: ElevatedButton.styleFrom(
+                                                minimumSize: const Size(0, 40),
+                                              ),
+                                              onPressed: () =>
+                                                  _openExtendFlow(quickHours: 1),
+                                              child: const Text('+1 Hora'),
+                                            ),
                                           ),
-                                          onPressed: () =>
-                                              _openExtendFlow(quickHours: 2),
-                                          child: const Text('+2 Horas'),
-                                        ),
+                                          const SizedBox(width: 10),
+                                          Expanded(
+                                            child: OutlinedButton(
+                                              style: OutlinedButton.styleFrom(
+                                                minimumSize: const Size(0, 40),
+                                              ),
+                                              onPressed: () =>
+                                                  _openExtendFlow(quickHours: 2),
+                                              child: const Text('+2 Horas'),
+                                            ),
+                                          ),
+                                        ],
                                       ),
                                     ],
                                   ),
-                                ],
-                              ),
+                                );
+                              },
                             ),
-                          ],
 
                           // Tarjeta Principal de Pase QR
                           Container(
@@ -808,18 +829,18 @@ class _QrStayScreenState extends State<QrStayScreen> {
                                             : AppTheme.surface,
                                         borderRadius: BorderRadius.circular(12),
                                       ),
-                                      child: Text(
-                                        '⏱ ${_formatCountdown(qr.validUntil)}',
+                                      child: LiveCountdownText(
+                                        targetTime: qr.validUntil,
+                                        prefix: '⏱ ',
+                                        expiredText: '⏱ 00:00:00',
                                         style: TextStyle(
-                                          fontFeatures: const [
-                                            FontFeature.tabularFigures(),
-                                          ],
                                           fontWeight: FontWeight.w800,
                                           fontSize: 13.5,
                                           color: _faacTotemHighContrast
                                               ? Colors.white
                                               : AppTheme.accent,
                                         ),
+                                        onExpired: _syncLowTimeAlert,
                                       ),
                                     ),
                                   ],
@@ -838,12 +859,15 @@ class _QrStayScreenState extends State<QrStayScreen> {
                                             .withValues(alpha: 0.08),
                                       ),
                                     ),
-                                    child: Image.memory(
-                                      pngBytes,
-                                      width: _faacTotemHighContrast ? 260 : 224,
-                                      height:
-                                          _faacTotemHighContrast ? 260 : 224,
-                                      fit: BoxFit.contain,
+                                    child: RepaintBoundary(
+                                      child: Image.memory(
+                                        pngBytes,
+                                        width: _faacTotemHighContrast ? 260 : 224,
+                                        height:
+                                            _faacTotemHighContrast ? 260 : 224,
+                                        fit: BoxFit.contain,
+                                        gaplessPlayback: true,
+                                      ),
                                     ),
                                   ),
                                 const SizedBox(height: 14),
@@ -1195,10 +1219,11 @@ class _QrStayScreenState extends State<QrStayScreen> {
                                       style: OutlinedButton.styleFrom(
                                         minimumSize: const Size(140, 38),
                                       ),
-                                      onPressed: () => setState(
-                                        () => _simulateLowTimeAlert =
-                                            !_simulateLowTimeAlert,
-                                      ),
+                                      onPressed: () {
+                                        _simulateLowTimeAlert =
+                                            !_simulateLowTimeAlert;
+                                        _syncLowTimeAlert();
+                                      },
                                       icon: const Icon(
                                         Icons.notifications_active_outlined,
                                         size: 16,
