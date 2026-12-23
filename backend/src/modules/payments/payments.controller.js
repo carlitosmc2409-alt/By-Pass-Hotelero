@@ -19,6 +19,7 @@ const submitProofSchema = z.object({
 
 const bdvNotificationSchema = z.object({
   hotelId: z.string().uuid(),
+  bankCode: z.enum(['0102', '0134', '0105', '0108', '0191']).optional(),
   rawText: z.string().optional(),
   amountVes: z.number().positive().optional(),
   reference: z.string().optional(),
@@ -26,7 +27,17 @@ const bdvNotificationSchema = z.object({
   payerCedula: z.string().optional(),
   payerBank: z.string().optional(),
   concept: z.string().optional(),
-  source: z.enum(['SIMULATED', 'BDV_NOTIFICATION']).optional(),
+  source: z
+    .enum([
+      'SIMULATED',
+      'BDV_NOTIFICATION',
+      'BANESCO_NOTIFICATION',
+      'MERCANTIL_NOTIFICATION',
+      'PROVINCIAL_NOTIFICATION',
+      'BNC_NOTIFICATION',
+      'BANK_API_WEBHOOK',
+    ])
+    .optional(),
 })
 
 // POST /api/v1/payments/:paymentId/submit-proof
@@ -168,6 +179,7 @@ async function handleBdvNotificationWebhook(request, reply) {
 
   return reply.status(201).send({
     bankEventId: bankEvent.id,
+    bankCode: bankEvent.bankCode || data.bankCode || '0102',
     amountVes: Number(bankEvent.amountVes),
     reference: bankEvent.reference,
     usedAiFallback,

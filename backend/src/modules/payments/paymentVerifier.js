@@ -416,6 +416,17 @@ async function recordBankEvent(input) {
         return auto.bankCode ? auto : parseBankNotification(input.rawText, '0102')
       })()
     : {}
+  if (
+    parsed &&
+    parsed.isIncomingCredit === false &&
+    input.rawText &&
+    input.amountVes === undefined &&
+    !input.reference
+  ) {
+    const err = new Error('Notificación corresponde a un débito o transferencia saliente')
+    err.statusCode = 422
+    throw err
+  }
   let reference = normalizeRef(input.reference || parsed.reference)
   let amountVes = input.amountVes !== undefined ? round2(input.amountVes) : parsed.amountVes
   let payerPhone = normalizeVePhone(input.payerPhone || parsed.payerPhone)
@@ -484,7 +495,7 @@ async function recordBankEvent(input) {
   const bankEvent = await prisma.bankEvent.create({
     data: {
       hotelId: input.hotelId,
-      source: input.source || 'BDV_NOTIFICATION',
+      source: input.source || parsed.source || 'BDV_NOTIFICATION',
       amountVes,
       reference,
       payerPhone,

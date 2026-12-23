@@ -18,18 +18,23 @@ const {
   ROOM_SERVICE_PREFIX,
   parseRoomServiceNote,
 } = require('../../utils/hotelSettings')
+const { BANK_CODES } = require('../../utils/banks')
 const { computeHotelReviewsData } = require('../reviews/reviews.controller')
 const bcrypt = require('bcryptjs')
 const { v4: uuidv4 } = require('uuid')
 const { z } = require('zod')
 
 const paymentInfoSchema = z.object({
-  bank: z.string().min(4).max(4),
+  bank: z
+    .string()
+    .min(4)
+    .max(4)
+    .refine((code) => BANK_CODES.includes(code), 'Código de banco venezolano inválido'),
   bankName: z.string().min(2).max(100).optional(),
   phone: z.string().min(10).max(20),
   idNumber: z.string().min(5).max(25),
   holderName: z.string().min(2).max(120).optional(),
-  fallbackExchangeRate: z.number().positive().optional(),
+  fallbackExchangeRate: z.number().positive().max(1000000).optional(),
 }).optional()
 
 const createHotelSchema = z.object({
@@ -71,6 +76,7 @@ const operationsSchema = z.object({
         available: z.boolean().default(true),
       })
     )
+    .max(100)
     .optional(),
 })
 

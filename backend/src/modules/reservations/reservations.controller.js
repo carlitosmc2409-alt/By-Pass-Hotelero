@@ -32,7 +32,8 @@ const roomServiceOrderSchema = z.object({
         qty: z.number().int().min(1).max(10).default(1),
       })
     )
-    .min(1, 'Selecciona al menos un producto'),
+    .min(1, 'Selecciona al menos un producto')
+    .max(20, 'Máximo 20 productos por pedido'),
   guestNote: z.string().max(180).optional(),
   gateway: z.enum(['PAGO_MOVIL', 'ZELLE', 'BINANCE_PAY', 'CASH']).default('PAGO_MOVIL'),
 })
@@ -502,8 +503,9 @@ async function handleDeliverRoomServiceOrder(request, reply) {
   }
 
   const isOwner = request.user.role === 'OWNER' && order.room.hotel.ownerId === request.user.id
+  const isReceptionist = request.user.role === 'RECEPTIONIST' && request.user.hotelId === order.room.hotelId
   const isCleaning = request.user.role === 'CLEANING' && request.user.hotelId === order.room.hotelId
-  if (!isOwner && !isCleaning) {
+  if (!isOwner && !isReceptionist && !isCleaning) {
     return reply.status(403).send({ message: 'Sin permiso para gestionar entregas de este hotel' })
   }
 
