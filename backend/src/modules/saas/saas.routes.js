@@ -9,6 +9,16 @@ async function saasRoutes(fastify) {
   fastify.get('/hotels/:hotelId/analytics', {
     preHandler: [fastify.authenticate, fastify.authorizeOwner],
   }, ctrl.handleHotelAnalytics)
+
+  // Exportación contable / SENIAT en CSV UTF-8 BOM (UTC-4, sin PII de huéspedes)
+  fastify.get('/hotels/:hotelId/export.csv', {
+    preHandler: [fastify.authenticate, fastify.authorizeOwner],
+  }, ctrl.handleHotelExportCsv)
+
+  // Estado actual de suscripción SaaS del hotel (con fallback a trial starter)
+  fastify.get('/hotels/:hotelId/subscription', {
+    preHandler: [fastify.authenticate, fastify.authorizeOwner],
+  }, ctrl.handleHotelSubscription)
 }
 
 module.exports = saasRoutes

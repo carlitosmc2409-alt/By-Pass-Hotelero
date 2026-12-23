@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/api_client.dart';
@@ -302,6 +301,12 @@ class _BookingPaymentScreenState extends State<BookingPaymentScreen> {
   Widget build(BuildContext context) {
     final resv = _reservation;
     final receptor = resv?.receptorPagoMovil ?? const {};
+    final bankCode = receptor['bank']?.toString().trim() ?? '';
+    final bankName = receptor['bankName']?.toString().trim() ?? '';
+    final receptorPhone = receptor['phone']?.toString().trim() ?? '';
+    final receptorId = receptor['idNumber']?.toString().trim() ?? '';
+    final hasCompleteReceptor =
+        bankCode.isNotEmpty && receptorPhone.isNotEmpty && receptorId.isNotEmpty;
     final expired = resv != null && _remainingHold.inSeconds <= 0;
 
     final title = _isRoomServiceFlow
@@ -315,10 +320,10 @@ class _BookingPaymentScreenState extends State<BookingPaymentScreen> {
         title: Text(title),
         actions: [
           AppTheme.themeToggleButton(),
-          IconButton(
+          const IconButton(
             tooltip: 'Modo Camuflaje',
             onPressed: StealthCalculatorScreen.enable,
-            icon: const Icon(Icons.calculate_outlined, size: 20),
+            icon: Icon(Icons.calculate_outlined, size: 20),
           ),
         ],
       ),
@@ -419,9 +424,10 @@ class _BookingPaymentScreenState extends State<BookingPaymentScreen> {
                             _isExtensionFlow
                                 ? 'Horas adicionales'
                                 : '1. Elige la duración',
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 15.5,
                               fontWeight: FontWeight.w700,
+                              color: AppTheme.textPrimary,
                             ),
                           ),
                           const SizedBox(height: 14),
@@ -527,9 +533,10 @@ class _BookingPaymentScreenState extends State<BookingPaymentScreen> {
                               expired
                                   ? 'Tiempo de reserva expirado'
                                   : 'Tasa BCV bloqueada por:',
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 12.5,
                                 fontWeight: FontWeight.w600,
+                                color: AppTheme.textPrimary,
                               ),
                             ),
                           ],
@@ -594,23 +601,32 @@ class _BookingPaymentScreenState extends State<BookingPaymentScreen> {
                             ],
                           ),
                           const Divider(height: 24),
-                          if ((receptor['bank'] == null || receptor['phone'] == null || receptor['idNumber'] == null))
+                          if (!hasCompleteReceptor)
                             Container(
                               margin: const EdgeInsets.only(bottom: 12),
                               padding: const EdgeInsets.all(12),
                               decoration: BoxDecoration(
-                                color: Colors.amber.withValues(alpha: 0.15),
+                                color: AppTheme.warning.withValues(alpha: 0.14),
                                 borderRadius: BorderRadius.circular(10),
-                                border: Border.all(color: Colors.amber.shade700),
+                                border: Border.all(
+                                  color:
+                                      AppTheme.warning.withValues(alpha: 0.45),
+                                ),
                               ),
                               child: Row(
                                 children: [
-                                  Icon(Icons.warning_amber_rounded, color: Colors.amber.shade700),
+                                  Icon(
+                                    Icons.warning_amber_rounded,
+                                    color: AppTheme.warning,
+                                  ),
                                   const SizedBox(width: 8),
-                                  const Expanded(
+                                  Expanded(
                                     child: Text(
                                       'Atención: El hotel no ha completado sus datos bancarios de Pago Móvil. Confirme con recepción antes de transferir.',
-                                      style: TextStyle(fontSize: 12, color: Colors.white70),
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: AppTheme.textPrimary,
+                                      ),
                                     ),
                                   ),
                                 ],
@@ -618,18 +634,23 @@ class _BookingPaymentScreenState extends State<BookingPaymentScreen> {
                             ),
                           _copyableRow(
                             'Banco',
-                            '${receptor['bank'] ?? 'N/D'} — ${receptor['bankName'] ?? 'No especificado'}',
-                            copyText: (receptor['bank'] ?? '').toString(),
+                            '${bankCode.isNotEmpty ? bankCode : 'N/D'} — ${bankName.isNotEmpty ? bankName : 'No especificado'}',
+                            copyText: bankCode.isNotEmpty ? bankCode : null,
                           ),
                           _copyableRow(
                             'Teléfono',
-                            receptor['phone']?.toString() ?? 'No especificado',
-                            copyText: receptor['phone']?.toString() ?? '',
+                            receptorPhone.isNotEmpty
+                                ? receptorPhone
+                                : 'No especificado',
+                            copyText:
+                                receptorPhone.isNotEmpty ? receptorPhone : null,
                           ),
                           _copyableRow(
                             'RIF / Cédula',
-                            receptor['idNumber']?.toString() ?? 'No especificado',
-                            copyText: receptor['idNumber']?.toString() ?? '',
+                            receptorId.isNotEmpty
+                                ? receptorId
+                                : 'No especificado',
+                            copyText: receptorId.isNotEmpty ? receptorId : null,
                           ),
                           _copyableRow(
                             'Equivalente USD (BCV)',
@@ -711,9 +732,9 @@ class _BookingPaymentScreenState extends State<BookingPaymentScreen> {
                             child: TextButton.icon(
                               onPressed: () {
                                 final summary =
-                                    'Banco: ${receptor['bank'] ?? '0102'}\n'
-                                    'Teléfono: ${receptor['phone'] ?? ''}\n'
-                                    'RIF/CI: ${receptor['idNumber'] ?? ''}\n'
+                                    'Banco: ${bankCode.isNotEmpty ? bankCode : 'N/D'}\n'
+                                    'Teléfono: $receptorPhone\n'
+                                    'RIF/CI: $receptorId\n'
                                     'Monto: ${resv.amountVes.toStringAsFixed(2)}';
                                 _copyValue('Datos Pago Móvil', summary);
                               },

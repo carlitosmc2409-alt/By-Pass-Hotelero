@@ -1,6 +1,7 @@
 const { prisma } = require('../../config/database')
 const env = require('../../config/env')
 const { validateHotelBridgeToken, safeCompareStrings } = require('../../utils/crypto')
+const { writeAuditLog } = require('../../utils/audit')
 const {
   normalizeRef,
   activateApprovedPaymentInTx,
@@ -236,6 +237,34 @@ async function handleConfirmPayment(request, reply) {
     activation,
   })
 
+  await writeAuditLog({
+    hotelId: hotel.id,
+    actorType: request.user.role === 'RECEPTIONIST' ? 'HOTEL_MEMBER' : 'OWNER',
+    actorId: request.user.id,
+    actorRole: request.user.role,
+    action: 'PAYMENT_MANUAL_CONFIRM',
+    entityType: 'Payment',
+    entityId: payment.id,
+    reason: reason || null,
+    beforeJson: {
+      status: payment.status,
+      gateway: payment.gateway,
+      gatewayRef: payment.gatewayRef || null,
+      amountUsd: Number(payment.amount || 0),
+      amountVes: payment.amountVes !== null ? Number(payment.amountVes) : null,
+    },
+    afterJson: {
+      status: 'APPROVED',
+      gateway: gateway || payment.gateway,
+      gatewayRef: gatewayRef || payment.gatewayRef || null,
+      reservationId: activation.targetReservationId,
+      isExtension: Boolean(activation.isExtension),
+      isRoomService: Boolean(activation.isRoomService),
+    },
+    ipAddress: request.ip,
+    userAgent: request.headers['user-agent'],
+  })
+
   return reply.send({
     message: activation.isRoomService
       ? 'Pago de consumo confirmado manualmente. Orden enviada a entrega en pasaplatos.'
@@ -290,6 +319,34 @@ async function handleRejectPayment(request, reply) {
     return reply.status(409).send({ message: 'El pago ya fue procesado concurrentemente' })
   }
 
+  const rejectReason = typeof request.body?.reason === 'string'
+    ? request.body.reason.slice(0, 500)
+    : null
+
+  await writeAuditLog({
+    hotelId: hotel.id,
+    actorType: request.user.role === 'RECEPTIONIST' ? 'HOTEL_MEMBER' : 'OWNER',
+    actorId: request.user.id,
+    actorRole: request.user.role,
+    action: 'PAYMENT_REJECT',
+    entityType: 'Payment',
+    entityId: payment.id,
+    reason: rejectReason,
+    beforeJson: {
+      status: payment.status,
+      gateway: payment.gateway,
+      amountUsd: Number(payment.amount || 0),
+      amountVes: payment.amountVes !== null ? Number(payment.amountVes) : null,
+    },
+    afterJson: {
+      status: 'FAILED',
+      reservationId: payment.reservationId,
+      reservationStatus: 'CANCELLED',
+    },
+    ipAddress: request.ip,
+    userAgent: request.headers['user-agent'],
+  })
+
   return reply.send({ message: 'Pago rechazado y reserva cancelada.' })
 }
 
@@ -326,8 +383,24 @@ async function handleListPending(request, reply) {
   return reply.send(payments)
 }
 
-// Registro en memoria de la salud del puente Android de cada hotel
+// Registro en memoria (acotado) + persistencia best-effort de la salud del puente Android de cada hotel
 const bdvBridgeStatusByHotel = new Map()
+const MAX_BRIDGE_HOTELS = 500
+const BDV_BANK_CODE = '0102'
+const BRIDGE_ONLINE_TTL_MS = 120000
+
+function setCachedBridgeStatus(hotelId, statusInfo) {
+  const key = String(hotelId)
+  if (bdvBridgeStatusByHotel.has(key)) {
+    bdvBridgeStatusByHotel.delete(key)
+  } else if (bdvBridgeStatusByHotel.size >= MAX_BRIDGE_HOTELS) {
+    const oldestKey = bdvBridgeStatusByHotel.keys().next().value
+    if (oldestKey !== undefined) {
+      bdvBridgeStatusByHotel.delete(oldestKey)
+    }
+  }
+  bdvBridgeStatusByHotel.set(key, statusInfo)
+}
 
 // POST /api/v1/payments/webhook/bdv-bridge/heartbeat
 async function handleBdvBridgeHeartbeat(request, reply) {
@@ -345,17 +418,48 @@ async function handleBdvBridgeHeartbeat(request, reply) {
   }
 
   const now = Date.now()
+  const nowDate = new Date(now)
+  const pendingQueueCount = Math.max(0, Math.round(Number(body.pendingQueueCount || 0) || 0))
+  const forwardedCount = Math.max(0, Math.round(Number(body.forwardedCount || 0) || 0))
+  const version = String(body.version || '2.0').slice(0, 64)
   const statusInfo = {
     hotelId,
     online: true,
     lastHeartbeatMs: now,
-    lastHeartbeatAt: new Date().toISOString(),
-    pendingQueueCount: Number(body.pendingQueueCount || 0),
-    forwardedCount: Number(body.forwardedCount || 0),
-    version: body.version || '2.0',
+    lastHeartbeatAt: nowDate.toISOString(),
+    pendingQueueCount,
+    forwardedCount,
+    version,
     ip: request.ip,
   }
-  bdvBridgeStatusByHotel.set(hotelId, statusInfo)
+  setCachedBridgeStatus(hotelId, statusInfo)
+
+  // Persistencia serverless-safe best-effort (no falla si la tabla aún no fue migrada)
+  try {
+    if (prisma?.bdvBridgeState?.upsert) {
+      await prisma.bdvBridgeState.upsert({
+        where: { hotelId_bankCode: { hotelId, bankCode: BDV_BANK_CODE } },
+        create: {
+          hotelId,
+          bankCode: BDV_BANK_CODE,
+          pendingQueueCount,
+          forwardedCount,
+          appVersion: version,
+          lastIpAddress: request.ip ? String(request.ip).slice(0, 64) : null,
+          lastHeartbeatAt: nowDate,
+        },
+        update: {
+          pendingQueueCount,
+          forwardedCount,
+          appVersion: version,
+          lastIpAddress: request.ip ? String(request.ip).slice(0, 64) : null,
+          lastHeartbeatAt: nowDate,
+        },
+      })
+    }
+  } catch (err) {
+    console.warn(`[bdvBridge] Fallback to memory cache for hotel ${hotelId}:`, err?.code || err?.message || 'unknown error')
+  }
 
   return reply.send({ status: 'ok', acknowledgedAt: statusInfo.lastHeartbeatAt })
 }
@@ -371,17 +475,46 @@ async function handleGetBdvBridgeStatus(request, reply) {
     return reply.status(403).send({ message: 'Sin acceso' })
   }
 
-  const record = bdvBridgeStatusByHotel.get(hotelId)
-  const isOnline = record && (Date.now() - record.lastHeartbeatMs < 120000)
+  const now = Date.now()
+  let record = bdvBridgeStatusByHotel.get(hotelId) || null
+  const memoryOnline = Boolean(record && (now - record.lastHeartbeatMs < BRIDGE_ONLINE_TTL_MS))
+
+  if (!memoryOnline) {
+    try {
+      if (prisma?.bdvBridgeState?.findUnique) {
+        const dbState = await prisma.bdvBridgeState.findUnique({
+          where: { hotelId_bankCode: { hotelId, bankCode: BDV_BANK_CODE } },
+        })
+        if (dbState?.lastHeartbeatAt) {
+          const dbHeartbeatMs = new Date(dbState.lastHeartbeatAt).getTime()
+          if (!record || dbHeartbeatMs >= record.lastHeartbeatMs) {
+            record = {
+              hotelId,
+              lastHeartbeatMs: dbHeartbeatMs,
+              lastHeartbeatAt: new Date(dbState.lastHeartbeatAt).toISOString(),
+              pendingQueueCount: Number(dbState.pendingQueueCount || 0),
+              forwardedCount: Number(dbState.forwardedCount || 0),
+              version: dbState.appVersion || null,
+            }
+            setCachedBridgeStatus(hotelId, record)
+          }
+        }
+      }
+    } catch (err) {
+      console.warn(`[bdvBridge] DB read fallback for hotel ${hotelId}:`, err?.code || err?.message || 'unknown error')
+    }
+  }
+
+  const isOnline = Boolean(record && (now - record.lastHeartbeatMs < BRIDGE_ONLINE_TTL_MS))
 
   return reply.send({
     hotelId,
-    online: Boolean(isOnline),
+    online: isOnline,
     lastHeartbeatAt: record?.lastHeartbeatAt || null,
     pendingQueueCount: record?.pendingQueueCount || 0,
     forwardedCount: record?.forwardedCount || 0,
     version: record?.version || null,
-    latencySec: record ? Math.round((Date.now() - record.lastHeartbeatMs) / 1000) : null,
+    latencySec: record ? Math.max(0, Math.round((now - record.lastHeartbeatMs) / 1000)) : null,
   })
 }
 

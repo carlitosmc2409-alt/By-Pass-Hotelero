@@ -9,6 +9,10 @@ const {
   parseRoomServiceNote,
 } = require('../../utils/hotelSettings')
 const { extractBdvNotificationWithAI } = require('./bdvAiExtractor')
+const {
+  parseBankNotification,
+  listSupportedBanks,
+} = require('./adapters')
 
 function normalizeRef(ref) {
   return String(ref || '').replace(/\D/g, '')
@@ -39,39 +43,7 @@ function normalizeVePhone(raw) {
  */
 function parseBdvNotificationText(rawText) {
   if (!rawText || typeof rawText !== 'string') return {}
-
-  let headerText = rawText
-  let concept = null
-  const conceptMatch = rawText.match(/\b(?:Concepto|Motivo)\s*[:.-]\s*([\s\S]*)$/i)
-  if (conceptMatch) {
-    concept = conceptMatch[1].trim()
-    headerText = rawText.slice(0, conceptMatch.index).trim()
-  }
-
-  let amountVes = null
-  const amountMatch = headerText.match(/Bs\.?\s*([0-9.,]+)/i)
-  if (amountMatch) {
-    const rawNum = amountMatch[1].trim()
-    const normalized = rawNum.includes(',')
-      ? rawNum.replace(/\./g, '').replace(',', '.')
-      : rawNum.replace(/,/g, '')
-    const parsed = parseFloat(normalized)
-    if (!Number.isNaN(parsed)) amountVes = round2(parsed)
-  }
-
-  let reference = null
-  const refMatch = headerText.match(/Ref(?:erencia)?[:.\s#-]*([0-9]{4,20})/i)
-  if (refMatch) {
-    reference = normalizeRef(refMatch[1])
-  }
-
-  let payerPhone = null
-  const phoneMatch = headerText.match(/(?:\+?58|0)?\s*(4(?:12|14|24|16|26))[\s-]*([0-9]{7})/)
-  if (phoneMatch) {
-    payerPhone = `+58${phoneMatch[1]}${phoneMatch[2]}`
-  }
-
-  return { amountVes, reference, payerPhone, concept }
+  return parseBankNotification(rawText, '0102')
 }
 
 function referencesMatch(guestRef, bankRef) {
@@ -438,7 +410,12 @@ async function reconcilePayment(paymentId, options = {}) {
  * Registra un evento bancario entrante e intenta conciliarlo al instante (con referencia o Zero-Click).
  */
 async function recordBankEvent(input) {
-  const parsed = input.rawText ? parseBdvNotificationText(input.rawText) : {}
+  const parsed = input.rawText
+    ? (() => {
+        const auto = parseBankNotification(input.rawText, input.bankCode)
+        return auto.bankCode ? auto : parseBankNotification(input.rawText, '0102')
+      })()
+    : {}
   let reference = normalizeRef(input.reference || parsed.reference)
   let amountVes = input.amountVes !== undefined ? round2(input.amountVes) : parsed.amountVes
   let payerPhone = normalizeVePhone(input.payerPhone || parsed.payerPhone)
@@ -614,6 +591,9 @@ module.exports = {
   normalizeVePhone,
   referencesMatch,
   parseBdvNotificationText,
+  parseBankNotification,
+  parseBankNotificationText: parseBankNotification,
+  listSupportedBanks,
   activateApprovedPaymentInTx,
   broadcastActivationEvents,
   reconcilePayment,

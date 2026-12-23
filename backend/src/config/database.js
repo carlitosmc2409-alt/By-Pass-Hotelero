@@ -1,9 +1,18 @@
 const { PrismaClient } = require('@prisma/client')
 const env = require('./env')
 
-const prisma = new PrismaClient({
-  log: env.isDev() ? ['query', 'info', 'warn', 'error'] : ['error'],
-})
+function createPrismaClient() {
+  const log = process.env.PRISMA_LOG_QUERIES === 'true'
+    ? ['query', 'info', 'warn', 'error']
+    : env.isDev()
+      ? ['warn', 'error']
+      : ['error']
+
+  return new PrismaClient({ log })
+}
+
+const prisma = globalThis.__staypassPrisma || createPrismaClient()
+globalThis.__staypassPrisma = prisma
 
 // Verificar conexión al iniciar
 async function connectDB() {

@@ -34,9 +34,37 @@ async function handleCreate(request, reply) {
 
 // GET /api/v1/rooms/:id
 async function handleGetOne(request, reply) {
-  const room = await prisma.room.findUnique({
-    where: { id: request.params.id },
-    include: { hotel: { select: { name: true, city: true, address: true } } },
+  const room = await prisma.room.findFirst({
+    where: {
+      id: request.params.id,
+      status: { not: 'DISABLED' },
+      hotel: { status: 'ACTIVE' },
+    },
+    select: {
+      id: true,
+      hotelId: true,
+      name: true,
+      description: true,
+      type: true,
+      floorNumber: true,
+      pricePerHour: true,
+      pricePerNight: true,
+      currency: true,
+      amenities: true,
+      photos: true,
+      maxGuests: true,
+      status: true,
+      sortOrder: true,
+      createdAt: true,
+      updatedAt: true,
+      hotel: {
+        select: {
+          name: true,
+          city: true,
+          address: true,
+        },
+      },
+    },
   })
   if (!room) return reply.status(404).send({ message: 'Habitación no encontrada' })
   return reply.send(room)

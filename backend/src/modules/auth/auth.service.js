@@ -145,11 +145,21 @@ async function verifyGuestOtp(phone, code, purpose) {
     throw error
   }
 
-  // Marcar OTP como usado
-  await prisma.otpCode.update({
-    where: { id: otp.id },
+  // Consumo atómico para evitar doble uso concurrente (TOCTOU)
+  const consumed = await prisma.otpCode.updateMany({
+    where: {
+      id: otp.id,
+      isUsed: false,
+      expiresAt: { gt: new Date() },
+    },
     data: { isUsed: true },
   })
+
+  if (consumed.count !== 1) {
+    const error = new Error('Código OTP inválido o expirado')
+    error.statusCode = 400
+    throw error
+  }
 
   if (purpose === 'PHONE_VERIFICATION') {
     // Activar cuenta
@@ -514,18 +524,11 @@ async function createAndSendOtp(phone, guestId, purpose) {
     data: {
       guestId: guestId || null,
       phone,
-      code,       // solo durante creación, no persiste en claro en DB
+      code: '', // nunca escribir código OTP en claro en PostgreSQL/WAL
       codeHash,
       purpose,
       expiresAt,
     },
-  })
-
-  // Limpiar código en claro de BD inmediatamente
-  // (el hash ya fue guardado, el código en claro solo se usa para enviar)
-  await prisma.otpCode.updateMany({
-    where: { phone, codeHash },
-    data: { code: '' }, // limpiamos el código en claro
   })
 
   await sendWhatsAppOtp(phone, code, purpose)
@@ -547,10 +550,21 @@ async function requestOtp(phone, purpose) {
  * Solicitar código de recuperación de contraseña por email (Resend)
  */
 async function requestPasswordReset(email) {
-  const owner = await prisma.owner.findUnique({ where: { email } })
+  const normalizedEmail = String(email || '').trim().toLowerCase()
+  const owner = await prisma.owner.findUnique({ where: { email: normalizedEmail } })
   if (!owner) {
     return { message: 'Si el correo está registrado, recibirás un enlace de recuperación en breve.' }
   }
+
+  // Invalidar códigos PASSWORD_RESET anteriores sin usar
+  await prisma.otpCode.updateMany({
+    where: {
+      phone: normalizedEmail,
+      purpose: 'PASSWORD_RESET',
+      isUsed: false,
+    },
+    data: { isUsed: true },
+  })
 
   const rawCode = generateOtp(6)
   const codeHash = hashValue(rawCode)
@@ -558,7 +572,7 @@ async function requestPasswordReset(email) {
 
   await prisma.otpCode.create({
     data: {
-      phone: email,
+      phone: normalizedEmail,
       code: '', // nunca persistir el código en claro en BD
       codeHash,
       purpose: 'PASSWORD_RESET',
@@ -580,11 +594,12 @@ async function requestPasswordReset(email) {
  * Restablecer contraseña con código de recuperación
  */
 async function resetPassword(email, code, newPassword) {
+  const normalizedEmail = String(email || '').trim().toLowerCase()
   const codeHash = hashValue(code)
 
   const otp = await prisma.otpCode.findFirst({
     where: {
-      phone: email,
+      phone: normalizedEmail,
       codeHash,
       purpose: 'PASSWORD_RESET',
       isUsed: false,
@@ -598,16 +613,27 @@ async function resetPassword(email, code, newPassword) {
     throw error
   }
 
-  await prisma.otpCode.update({
-    where: { id: otp.id },
+  // Consumo atómico para evitar doble uso concurrente (TOCTOU)
+  const consumed = await prisma.otpCode.updateMany({
+    where: {
+      id: otp.id,
+      isUsed: false,
+      expiresAt: { gt: new Date() },
+    },
     data: { isUsed: true },
   })
+
+  if (consumed.count !== 1) {
+    const error = new Error('Código de recuperación inválido o expirado')
+    error.statusCode = 400
+    throw error
+  }
 
   const passwordHash = await bcrypt.hash(newPassword, env.BCRYPT_ROUNDS)
 
   await prisma.$transaction(async (tx) => {
     const updatedOwner = await tx.owner.update({
-      where: { email },
+      where: { email: normalizedEmail },
       data: { passwordHash },
       select: { id: true },
     })

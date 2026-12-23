@@ -62,18 +62,40 @@ const requestOtpSchema = z.object({
 
 // ── Propietario ───────────────────────────────────────────────
 
+const ownerPasswordSchema = z
+  .string()
+  .min(10, 'Contraseña mínima de 10 caracteres para propietarios')
+  .max(100)
+  .regex(/[A-Z]/, 'Debe tener al menos una mayúscula')
+  .regex(/[0-9]/, 'Debe tener al menos un número')
+  .regex(/[^A-Za-z0-9]/, 'Debe tener al menos un carácter especial')
+
+const normalizedEmailSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .email('Email inválido')
+
 const registerOwnerSchema = z.object({
   fullName: z.string().min(3).max(100),
   email: z.string().email('Email inválido'),
   phone: venezuelaPhone,
   cedula: cedulaBase,
-  password: z
+  password: ownerPasswordSchema,
+})
+
+const forgotPasswordSchema = z.object({
+  email: normalizedEmailSchema,
+})
+
+const resetPasswordSchema = z.object({
+  email: normalizedEmailSchema,
+  code: z
     .string()
-    .min(10, 'Contraseña mínima de 10 caracteres para propietarios')
-    .max(100)
-    .regex(/[A-Z]/, 'Debe tener al menos una mayúscula')
-    .regex(/[0-9]/, 'Debe tener al menos un número')
-    .regex(/[^A-Za-z0-9]/, 'Debe tener al menos un carácter especial'),
+    .trim()
+    .length(6, 'El código debe tener 6 dígitos')
+    .regex(/^\d{6}$/, 'El código debe contener solo dígitos'),
+  newPassword: ownerPasswordSchema,
 })
 
 const loginOwnerSchema = z.object({
@@ -90,7 +112,7 @@ const loginCleaningSchema = z.object({
 const loginReceptionistSchema = z.object({
   hotelCode: z.string().max(120).optional(),
   username: z.string().min(2).max(60),
-  password: z.string().min(4).max(100),
+  password: z.string().min(8, 'Contraseña mínima de 8 caracteres').max(100),
 })
 
 module.exports = {
@@ -102,6 +124,8 @@ module.exports = {
   requestOtpSchema,
   registerOwnerSchema,
   loginOwnerSchema,
+  forgotPasswordSchema,
+  resetPasswordSchema,
   loginCleaningSchema,
   loginReceptionistSchema,
 }

@@ -93,29 +93,35 @@ class _AuthScreenState extends State<AuthScreen> {
   }
 
   Future<void> _openServerUrlDialog() async {
+    if (!kDebugMode) return;
     final ctrl = TextEditingController(text: ApiClient.baseUrl);
-    final saved = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Servidor API StayPass'),
-        content: TextField(
-          controller: ctrl,
-          decoration: const InputDecoration(
-            labelText: 'URL API (ej: http://192.168.0.122:3000/api/v1)',
+    String? saved;
+    try {
+      saved = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Servidor API StayPass'),
+          content: TextField(
+            controller: ctrl,
+            decoration: const InputDecoration(
+              labelText: 'URL API (ej: http://192.168.0.122:3000/api/v1)',
+            ),
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Cancelar'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+              child: const Text('Guardar'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('Cancelar'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
-            child: const Text('Guardar'),
-          ),
-        ],
-      ),
-    );
+      );
+    } finally {
+      ctrl.dispose();
+    }
     if (saved != null && saved.isNotEmpty) {
       await ApiClient.setCustomBaseUrl(saved);
       await _loadBanks();
@@ -259,21 +265,24 @@ class _AuthScreenState extends State<AuthScreen> {
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  TextButton.icon(
-                    onPressed: _openServerUrlDialog,
-                    icon: Icon(
-                      Icons.dns_outlined,
-                      size: 16,
-                      color: AppTheme.textSecondary,
-                    ),
-                    label: Text(
-                      'Servidor',
-                      style: TextStyle(
-                        fontSize: 12.5,
+                  if (kDebugMode)
+                    TextButton.icon(
+                      onPressed: _openServerUrlDialog,
+                      icon: Icon(
+                        Icons.dns_outlined,
+                        size: 16,
                         color: AppTheme.textSecondary,
                       ),
-                    ),
-                  ),
+                      label: Text(
+                        'Servidor',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: AppTheme.textSecondary,
+                        ),
+                      ),
+                    )
+                  else
+                    const SizedBox.shrink(),
                   Row(
                     children: [
                       AppTheme.themeToggleButton(),

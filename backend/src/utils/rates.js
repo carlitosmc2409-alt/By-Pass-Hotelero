@@ -1,8 +1,36 @@
 const env = require('../config/env')
 
 const CACHE_TTL_MS = 60 * 60 * 1000 // 1 hora
+const MAX_RATE_JUMP_RATIO = 0.5 // Máximo ±50% de salto respecto a referencia
 let cachedRate = null
 let cachedAt = 0
+
+/**
+ * Valida sanidad de una tasa Bs/USD externa:
+ * - Debe ser un número finito y estrictamente positivo.
+ * - Si existe una referencia (cachedRate o fallbackRate), rechaza saltos >50%.
+ */
+function validateRateSanity(newRate, referenceRate = null) {
+  if (newRate === null || newRate === undefined || newRate === '') {
+    return false
+  }
+  const candidate = Number(newRate)
+  if (!Number.isFinite(candidate) || candidate <= 0) {
+    return false
+  }
+
+  if (referenceRate !== null && referenceRate !== undefined && referenceRate !== '') {
+    const ref = Number(referenceRate)
+    if (Number.isFinite(ref) && ref > 0) {
+      const deviation = Math.abs(candidate - ref) / ref
+      if (deviation > MAX_RATE_JUMP_RATIO) {
+        return false
+      }
+    }
+  }
+
+  return true
+}
 
 let externalFetcher = async () => {
   const res = await fetch('https://ve.dolarapi.com/v1/dolares/oficial', {
@@ -46,11 +74,13 @@ async function getRate(options = {}) {
 
   try {
     const live = await externalFetcher()
-    if (live > 0) {
+    const referenceRate = cachedRate || (Number(fallbackRate) > 0 ? Number(fallbackRate) : null)
+    if (validateRateSanity(live, referenceRate)) {
       cachedRate = round2(live)
       cachedAt = now
       return cachedRate
     }
+    console.warn(`[Rates] Tasa externa rechazada por control de sanidad: ${live} (ref: ${referenceRate})`)
   } catch (_) {
     // Continuar hacia la cadena de respaldo
   }
@@ -76,4 +106,4 @@ function round2(n) {
   return Math.round((Number(n) + Number.EPSILON) * 100) / 100
 }
 
-module.exports = { getRate, round2, setRateFetcher }
+module.exports = { getRate, round2, setRateFetcher, validateRateSanity }
