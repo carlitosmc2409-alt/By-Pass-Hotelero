@@ -1,5 +1,10 @@
 // Este archivo usa Prisma Schema Language
 // Ref: https://pris.ly/d/prisma-schema
+//
+// Fase 1 (ZERO-DOWNTIME EXPAND) — Esquema v2 SaaS multi-tenant para StayPass.
+// Todos los modelos, campos y columnas v1 existentes permanecen 100% retrocompatibles.
+// Los índices sobre tablas existentes se crean sin bloqueo vía:
+//   backend/prisma/migrations/manual_v2_concurrent_indexes.sql
 
 generator client {
   provider = "prisma-client-js"
@@ -8,27 +13,108 @@ generator client {
 datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
+  // Para Supabase Pro + PgBouncer (puerto 6543 en Vercel serverless) y migraciones
+  // directas (puerto 5432), descomenta la línea siguiente solo cuando DIRECT_URL
+  // esté definida en TODOS los entornos donde se ejecute `prisma generate` o `migrate`:
+  // directUrl = env("DIRECT_URL")
+  // Mientras tanto, ejecuta migraciones pasando DIRECT_URL como DATABASE_URL:
+  //   DATABASE_URL="$DIRECT_URL" npx prisma migrate deploy
+  // Ver docs/PRISMA-V2-MIGRATION-GUIDE.md para el procedimiento completo.
+}
+
+// ============================================================
+// CATÁLOGO SAAS Y SUSCRIPCIONES POR HOTEL
+// Alineado con SAAS_PLANS y HAAS_ADDONS en src/modules/saas/saas.controller.js
+// ============================================================
+model Plan {
+  id                                String         @id // "starter" | "pro" | "enterprise"
+  name                              String
+  badge                             String?
+  monthlyUsd                        Decimal        @db.Decimal(10, 2)
+  pricePerExtraRoomUsd              Decimal        @db.Decimal(10, 2)
+  includedRooms                     Int
+  recommendedFor                    String
+  hardwareRequired                  Boolean        @default(false)
+  directBookingCommissionPct        Decimal        @default(0) @db.Decimal(5, 2)
+  marketplaceDiscoveryCommissionPct Decimal        @db.Decimal(5, 2)
+  features                          Json           @default("[]")
+  isActive                          Boolean        @default(true)
+  sortOrder                         Int            @default(0)
+  createdAt                         DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt                         DateTime       @updatedAt @db.Timestamptz(3)
+
+  subscriptions                     Subscription[]
+
+  @@map("plans")
+}
+
+model Subscription {
+  id                    String             @id @default(uuid())
+  hotelId               String             @unique
+  planId                String
+  status                SubscriptionStatus @default(TRIALING)
+  billingCycle          BillingCycle       @default(MONTHLY)
+  currency              String             @default("USD")
+  monthlyAmountUsd      Decimal            @db.Decimal(10, 2)
+  includedRoomsSnapshot Int
+  extraRoomsCount       Int                @default(0)
+  // Add-on HaaS opcional (ej: "faac-totem-kit": upfrontUsd 95, monthlyUsd 29)
+  haasAddonId           String?
+  haasLanes             Int                @default(0)
+  haasUpfrontUsd        Decimal            @default(0) @db.Decimal(10, 2)
+  haasMonthlyUsd        Decimal            @default(0) @db.Decimal(10, 2)
+  trialEndsAt           DateTime?          @db.Timestamptz(3)
+  currentPeriodStart    DateTime           @db.Timestamptz(3)
+  currentPeriodEnd      DateTime           @db.Timestamptz(3)
+  cancelledAt           DateTime?          @db.Timestamptz(3)
+  cancelReason          String?
+  metadata              Json               @default("{}")
+  createdAt             DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt             DateTime           @updatedAt @db.Timestamptz(3)
+
+  hotel                 Hotel              @relation(fields: [hotelId], references: [id], onDelete: Restrict)
+  plan                  Plan               @relation(fields: [planId], references: [id], onDelete: Restrict)
+
+  @@index([planId])
+  @@index([status, currentPeriodEnd])
+  @@map("subscriptions")
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  PAUSED
+  CANCELLED
+  EXPIRED
+}
+
+enum BillingCycle {
+  MONTHLY
+  QUARTERLY
+  ANNUAL
 }
 
 // ============================================================
 // PROPIETARIOS DE HOTELES
 // ============================================================
 model Owner {
-  id            String   @id @default(uuid())
+  id            String         @id @default(uuid())
   fullName      String
-  email         String   @unique
-  phone         String   @unique       // Formato +58XXXXXXXXXX
-  cedula        String   @unique       // V-12345678 / E-12345678
+  email         String         @unique
+  phone         String         @unique // Formato +58XXXXXXXXXX
+  cedula        String         @unique // V-12345678 / E-12345678
   passwordHash  String
   twoFaSecret   String?                // TOTP para 2FA (fase posterior)
-  twoFaEnabled  Boolean  @default(false)
-  bankAccounts  Json     @default("[]") // [{bank, accountNumber, type}]
-  isActive      Boolean  @default(true)
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  twoFaEnabled  Boolean        @default(false)
+  bankAccounts  Json           @default("[]") // [{bank, accountNumber, type}]
+  isActive      Boolean        @default(true)
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
 
   hotels        Hotel[]
   refreshTokens RefreshToken[]
+  otpCodes      OtpCode[]
 
   @@map("owners")
 }
@@ -37,29 +123,44 @@ model Owner {
 // HOTELES / MOTELES
 // ============================================================
 model Hotel {
-  id          String      @id @default(uuid())
-  ownerId     String
-  name        String
-  slug        String      @unique     // para URL amigable
-  address     String
-  city        String
-  state       String      @default("Venezuela")
-  latitude    Float?
-  longitude   Float?
-  phone       String?
-  description String?
-  coverPhoto  String?                 // URL S3
-  photos      Json        @default("[]") // array de URLs S3
-  status      HotelStatus @default(ACTIVE)
-  settings    Json        @default("{}") // config flexible: check-in hora, etc.
+  id           String           @id @default(uuid())
+  ownerId      String
+  name         String
+  slug         String           @unique // para URL amigable
+  address      String
+  city         String
+  state        String           @default("Venezuela")
+  latitude     Float?
+  longitude    Float?
+  phone        String?
+  description  String?
+  coverPhoto   String?                  // URL S3
+  photos       Json             @default("[]") // array de URLs S3
+  status       HotelStatus      @default(ACTIVE)
+  settings     Json             @default("{}") // config flexible: check-in hora, etc.
   // Cuenta donde el hotel recibe Pago Móvil: { bank, phone, idNumber, holderName }
-  paymentInfo Json        @default("{}")
-  createdAt   DateTime    @default(now())
-  updatedAt   DateTime    @updatedAt
+  paymentInfo  Json             @default("{}")
+  // Fase 1 v2 (aditivas, retrocompatibles con v1)
+  ratingAvg    Decimal?         @db.Decimal(3, 2)
+  reviewsCount Int              @default(0)
+  deletedAt    DateTime?        @db.Timestamptz(3)
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
 
-  owner       Owner       @relation(fields: [ownerId], references: [id])
-  rooms       Room[]
+  owner        Owner            @relation(fields: [ownerId], references: [id])
+  rooms        Room[]
+  subscription Subscription?
+  members      HotelMember[]
+  reviews      Review[]
+  iotDevices   IotDevice[]
+  bridgeStates BdvBridgeState[]
+  auditLogs    AuditLog[]
+  payments     Payment[]
+  accessLogs   AccessLog[]
 
+  // Índices creados CONCURRENTLY en manual_v2_concurrent_indexes.sql
+  @@index([ownerId], map: "idx_hotels_owner_id")
+  @@index([deletedAt, createdAt], map: "idx_hotels_deleted_created")
   @@map("hotels")
 }
 
@@ -70,30 +171,66 @@ enum HotelStatus {
 }
 
 // ============================================================
+// PERSONAL OPERATIVO DEL HOTEL (Normalizado desde hotels.settings)
+// ============================================================
+model HotelMember {
+  id             String          @id @default(uuid())
+  hotelId        String
+  role           HotelMemberRole
+  fullName       String
+  alias          String          // alias de limpieza o username de recepción
+  email          String?
+  phone          String?
+  credentialHash String          // bcrypt hash del PIN o password
+  isActive       Boolean         @default(true)
+  lastLoginAt    DateTime?       @db.Timestamptz(3)
+  deletedAt      DateTime?       @db.Timestamptz(3)
+  createdAt      DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime        @updatedAt @db.Timestamptz(3)
+
+  hotel          Hotel           @relation(fields: [hotelId], references: [id], onDelete: Restrict)
+  refreshTokens  RefreshToken[]
+
+  @@unique([hotelId, alias])
+  @@index([hotelId, role, isActive])
+  @@map("hotel_members")
+}
+
+enum HotelMemberRole {
+  CLEANING
+  RECEPTIONIST
+  MANAGER
+}
+
+// ============================================================
 // HABITACIONES
 // ============================================================
 model Room {
-  id             String       @id @default(uuid())
-  hotelId        String
-  name           String                // "101", "Suite A"
-  description    String?
-  type           RoomType     @default(STANDARD)
-  floorNumber    Int          @default(1)
-  pricePerHour   Decimal      @db.Decimal(10, 2)
-  pricePerNight  Decimal      @db.Decimal(10, 2)
-  currency       String       @default("USD")
-  amenities      Json         @default("[]") // ["WiFi","TV","Jacuzzi"]
-  photos         Json         @default("[]") // URLs S3
-  maxGuests      Int          @default(2)
-  status         RoomStatus   @default(AVAILABLE)
-  lockDeviceId   String?               // ID de cerradura IoT
-  sortOrder      Int          @default(0)
-  createdAt      DateTime     @default(now())
-  updatedAt      DateTime     @updatedAt
+  id            String        @id @default(uuid())
+  hotelId       String
+  name          String                // "101", "Suite A"
+  description   String?
+  type          RoomType      @default(STANDARD)
+  floorNumber   Int           @default(1)
+  pricePerHour  Decimal       @db.Decimal(10, 2)
+  pricePerNight Decimal       @db.Decimal(10, 2)
+  currency      String        @default("USD")
+  amenities     Json          @default("[]") // ["WiFi","TV","Jacuzzi"]
+  photos        Json          @default("[]") // URLs S3
+  maxGuests     Int           @default(2)
+  status        RoomStatus    @default(AVAILABLE)
+  lockDeviceId  String?               // ID de cerradura IoT
+  sortOrder     Int           @default(0)
+  // Fase 1 v2 (aditiva)
+  deletedAt     DateTime?     @db.Timestamptz(3)
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
 
-  hotel          Hotel        @relation(fields: [hotelId], references: [id])
-  reservations   Reservation[]
+  hotel         Hotel         @relation(fields: [hotelId], references: [id])
+  reservations  Reservation[]
 
+  // Índice creado CONCURRENTLY en manual_v2_concurrent_indexes.sql
+  @@index([hotelId, deletedAt], map: "idx_rooms_hotel_deleted")
   @@map("rooms")
 }
 
@@ -116,47 +253,65 @@ enum RoomStatus {
 // HUÉSPEDES
 // ============================================================
 model Guest {
-  id           String   @id @default(uuid())
-  fullName     String
-  phone        String   @unique       // +58XXXXXXXXXX
-  phoneHash    String   @unique       // hash del teléfono (búsquedas seguras)
-  cedula       String?  @unique       // V-12345678 (opcional pero recomendado)
-  passwordHash String
-  isVerified   Boolean  @default(false) // verificado por WhatsApp OTP
-  isActive     Boolean  @default(true)
+  id            String         @id @default(uuid())
+  fullName      String
+  phone         String         @unique // +58XXXXXXXXXX
+  phoneHash     String         @unique // hash del teléfono (búsquedas seguras)
+  cedula        String?        @unique // V-12345678 (opcional pero recomendado)
+  passwordHash  String
+  isVerified    Boolean        @default(false) // verificado por WhatsApp OTP
+  isActive      Boolean        @default(true)
 
   // Datos de pago frecuente (Pago Móvil). Cédula y teléfono van cifrados (AES-256-GCM).
   paymentCedula String?
-  paymentBank   String?               // código de banco de 4 dígitos (ej: 0102)
+  paymentBank   String?                // código de banco de 4 dígitos (ej: 0102)
   paymentPhone  String?
 
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
 
-  reservations   Reservation[]
-  otpCodes       OtpCode[]
-  refreshTokens  RefreshToken[]
+  reservations  Reservation[]
+  otpCodes      OtpCode[]
+  refreshTokens RefreshToken[]
+  reviews       Review[]
 
   @@map("guests")
 }
 
 // ============================================================
-// OTP (Verificación por WhatsApp)
+// OTP (Verificación por WhatsApp / SMS / Email)
 // ============================================================
 model OtpCode {
-  id          String    @id @default(uuid())
+  id          String     @id @default(uuid())
   guestId     String?
-  phone       String                  // A quien se envió
-  code        String                  // 6 dígitos (en claro solo durante validación)
-  codeHash    String                  // hash del código
+  ownerId     String?
+  channel     OtpChannel @default(WHATSAPP)
+  recipient   String?                // destino genérico (+58... o email) para v2
+  phone       String?                // retrocompatible v1 (nullable para permitir OTP email en v2)
+  code        String?                // retrocompatible v1 (nullable para no guardar claro en v2)
+  codeHash    String                 // hash del código
   purpose     OtpPurpose
-  isUsed      Boolean   @default(false)
+  attempts    Int        @default(0)
+  maxAttempts Int        @default(5)
+  isUsed      Boolean    @default(false)
   expiresAt   DateTime
-  createdAt   DateTime  @default(now())
+  createdAt   DateTime   @default(now())
 
-  guest       Guest?    @relation(fields: [guestId], references: [id])
+  guest       Guest?     @relation(fields: [guestId], references: [id])
+  owner       Owner?     @relation(fields: [ownerId], references: [id], onDelete: SetNull)
 
+  // Índices creados CONCURRENTLY en manual_v2_concurrent_indexes.sql
+  @@index([recipient, purpose, isUsed, expiresAt], map: "idx_otp_codes_recipient_lookup")
+  @@index([phone, purpose, isUsed, expiresAt], map: "idx_otp_codes_phone_lookup")
+  @@index([ownerId], map: "idx_otp_codes_owner_id")
+  @@index([guestId], map: "idx_otp_codes_guest_id")
   @@map("otp_codes")
+}
+
+enum OtpChannel {
+  WHATSAPP
+  SMS
+  EMAIL
 }
 
 enum OtpPurpose {
@@ -169,172 +324,371 @@ enum OtpPurpose {
 // REFRESH TOKENS (JWT)
 // ============================================================
 model RefreshToken {
-  id          String   @id @default(uuid())
-  guestId     String?
-  ownerId     String?
-  tokenHash   String   @unique        // hash del refresh token
-  userAgent   String?
-  ip          String?
-  expiresAt   DateTime
-  revokedAt   DateTime?
-  createdAt   DateTime @default(now())
+  id                  String       @id @default(uuid())
+  guestId             String?
+  ownerId             String?
+  hotelMemberId       String?
+  tokenHash           String       @unique // hash del refresh token
+  replacedByTokenHash String?              // detección de reuso / rotación de tokens
+  userAgent           String?
+  ip                  String?
+  expiresAt           DateTime
+  revokedAt           DateTime?
+  createdAt           DateTime     @default(now())
 
-  guest       Guest?   @relation(fields: [guestId], references: [id])
-  owner       Owner?   @relation(fields: [ownerId], references: [id])
+  guest               Guest?       @relation(fields: [guestId], references: [id])
+  owner               Owner?       @relation(fields: [ownerId], references: [id])
+  hotelMember         HotelMember? @relation(fields: [hotelMemberId], references: [id], onDelete: SetNull)
 
   @@map("refresh_tokens")
 }
 
 // ============================================================
-// RESERVAS
+// RESERVAS (Estadías, Extensiones y Room Service)
 // ============================================================
 model Reservation {
-  id              String            @id @default(uuid())
-  guestId         String
-  roomId          String
-  checkIn         DateTime
-  checkOut        DateTime
-  durationHours   Int
-  totalAmount     Decimal           @db.Decimal(10, 2)
-  currency        String            @default("USD")
-  status          ReservationStatus @default(PENDING_PAYMENT)
-  notes           String?
-  createdAt       DateTime          @default(now())
-  updatedAt       DateTime          @updatedAt
+  id                  String            @id @default(uuid())
+  guestId             String
+  roomId              String
+  checkIn             DateTime
+  checkOut            DateTime
+  durationHours       Int
+  totalAmount         Decimal           @db.Decimal(10, 2)
+  currency            String            @default("USD")
+  status              ReservationStatus @default(PENDING_PAYMENT)
+  // Fase 1 v2 (aditivas: reemplazan prefijos ROOM_SERVICE_OF:/EXTENSION_OF: en Fase 2/3)
+  kind                ReservationKind   @default(STAY)
+  parentReservationId String?
+  notes               String?
+  createdAt           DateTime          @default(now())
+  updatedAt           DateTime          @updatedAt
 
-  guest           Guest             @relation(fields: [guestId], references: [id])
-  room            Room              @relation(fields: [roomId], references: [id])
-  payment         Payment?
-  accessToken     AccessToken?
+  guest               Guest             @relation(fields: [guestId], references: [id])
+  room                Room              @relation(fields: [roomId], references: [id])
+  parentReservation   Reservation?      @relation("ReservationHierarchy", fields: [parentReservationId], references: [id], onDelete: SetNull)
+  childReservations   Reservation[]     @relation("ReservationHierarchy")
+  payment             Payment?
+  accessToken         AccessToken?
+  review              Review?
 
+  // Índices creados CONCURRENTLY en manual_v2_concurrent_indexes.sql
+  @@index([roomId, status, checkIn], map: "idx_reservations_room_status_checkin")
+  @@index([guestId, createdAt(sort: Desc)], map: "idx_reservations_guest_created")
+  @@index([status, checkOut], map: "idx_reservations_status_checkout")
+  @@index([kind, status], map: "idx_reservations_kind_status")
   @@map("reservations")
 }
 
+enum ReservationKind {
+  STAY
+  EXTENSION
+  ROOM_SERVICE
+}
+
 enum ReservationStatus {
-  PENDING_PAYMENT    // Esperando pago
+  PENDING_PAYMENT        // Esperando pago
   PAYMENT_PENDING_REVIEW // Pago en revisión (Pago Móvil / Zelle)
-  ACTIVE             // Pago confirmado, huésped puede entrar
-  COMPLETED          // Check-out realizado
-  CANCELLED          // Cancelada
-  EXPIRED            // Tiempo expirado sin check-out
+  ACTIVE                 // Pago confirmado, huésped puede entrar
+  COMPLETED              // Check-out realizado
+  CANCELLED              // Cancelada
+  EXPIRED                // Tiempo expirado sin check-out
+}
+
+// ============================================================
+// RESEÑAS VERIFICADAS (Normalizadas desde hotels.settings.reviews)
+// ============================================================
+model Review {
+  id                String      @id @default(uuid())
+  hotelId           String
+  reservationId     String      @unique
+  guestId           String
+  rating            Int         // 1..5 (CHECK en manual_v2_concurrent_indexes.sql)
+  tags              Json        @default("[]")
+  comment           String      @default("")
+  roomNameSnapshot  String?
+  guestDisplayLabel String?     // inicial discreta ej: "Carlos P." (no PII completa)
+  isPublished       Boolean     @default(true)
+  deletedAt         DateTime?   @db.Timestamptz(3)
+  createdAt         DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime    @updatedAt @db.Timestamptz(3)
+
+  hotel             Hotel       @relation(fields: [hotelId], references: [id], onDelete: Restrict)
+  reservation       Reservation @relation(fields: [reservationId], references: [id], onDelete: Restrict)
+  guest             Guest       @relation(fields: [guestId], references: [id], onDelete: Restrict)
+
+  @@index([hotelId, isPublished, createdAt])
+  @@index([guestId])
+  @@map("reviews")
 }
 
 // ============================================================
 // PAGOS
 // ============================================================
 model Payment {
-  id              String        @id @default(uuid())
-  reservationId   String        @unique
+  id              String         @id @default(uuid())
+  reservationId   String         @unique
+  // Fase 1 v2 (aditivas, backfilled en Fase 2)
+  hotelId         String?
   gateway         PaymentGateway
-  gatewayRef      String?               // referencia bancaria normalizada (solo dígitos)
-  amount          Decimal       @db.Decimal(10, 2)   // monto en moneda de la habitación (USD)
-  currency        String        @default("USD")
-  amountVes       Decimal?      @db.Decimal(14, 2)   // monto a pagar en bolívares (bloqueado)
-  exchangeRate    Decimal?      @db.Decimal(14, 4)   // tasa Bs/USD usada al crear la reserva
-  expiresAt       DateTime?                          // límite para pagar con ese monto en Bs
-  reportedAt      DateTime?                          // cuando el huésped reportó la referencia
-  status          PaymentStatus @default(PENDING)
-  metadata        Json          @default("{}") // datos extra del gateway
+  gatewayRef      String?                // referencia bancaria normalizada (solo dígitos)
+  referenceLast6  String?                // últimos 6 dígitos normalizados para matching rápido
+  amount          Decimal        @db.Decimal(10, 2) // monto en moneda de la habitación (USD)
+  currency        String         @default("USD")
+  amountVes       Decimal?       @db.Decimal(14, 2) // monto a pagar en bolívares (bloqueado)
+  exchangeRate    Decimal?       @db.Decimal(14, 4) // tasa Bs/USD usada al crear la reserva
+  expiresAt       DateTime?                         // límite para pagar con ese monto en Bs
+  reportedAt      DateTime?                         // cuando el huésped reportó la referencia
+  status          PaymentStatus  @default(PENDING)
+  metadata        Json           @default("{}") // datos extra del gateway
   confirmedAt     DateTime?
-  confirmedBy     String?               // "system:bank-event:<id>" o ID del propietario
-  createdAt       DateTime      @default(now())
-  updatedAt       DateTime      @updatedAt
+  confirmedBy     String?                // "system:bank-event:<id>" o ID del propietario
+  confirmedByType String?                // "SYSTEM" | "OWNER" | "RECEPTIONIST" | "MANAGER"
+  confirmedById   String?                // UUID actor o ID BankEvent
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
 
-  reservation     Reservation   @relation(fields: [reservationId], references: [id])
+  reservation     Reservation    @relation(fields: [reservationId], references: [id])
+  hotel           Hotel?         @relation(fields: [hotelId], references: [id], onDelete: SetNull)
   bankEvent       BankEvent?
 
   // Una referencia bancaria no puede usarse en dos pagos
   @@unique([gateway, gatewayRef])
+  // Índices creados CONCURRENTLY en manual_v2_concurrent_indexes.sql
+  @@index([hotelId, status, createdAt], map: "idx_payments_hotel_status_created")
+  @@index([status, expiresAt], map: "idx_payments_status_expires")
+  @@index([status, confirmedAt(sort: Desc)], map: "idx_payments_status_confirmed")
   @@map("payments")
 }
 
 // ============================================================
 // EVENTOS BANCARIOS (pagos recibidos por el hotel)
-// Los alimenta el simulador, y más adelante el agente que lee las
-// notificaciones del banco en el teléfono del propietario.
+// Los alimenta el simulador, y el puente Android / webhook bancario.
 // ============================================================
 model BankEvent {
-  id                String          @id @default(uuid())
-  hotelId           String
-  source            BankEventSource
-  amountVes         Decimal         @db.Decimal(14, 2)
-  reference         String                  // solo dígitos
-  payerPhone        String?                 // +58XXXXXXXXXX si el banco lo informa
-  payerCedula       String?                 // solo dígitos si el banco lo informa
-  payerBank         String?                 // código de banco si el banco lo informa
-  concept           String?                 // texto libre del pagador (NO es confiable)
-  rawText           String?                 // texto original de la notificación
-  receivedAt        DateTime        @default(now())
-  matchedPaymentId  String?         @unique
-  createdAt         DateTime        @default(now())
+  id               String          @id @default(uuid())
+  hotelId          String
+  bankCode         String          @default("0102") // código SUDEBAN 4 dígitos (0102 = BDV)
+  source           BankEventSource
+  externalEventId  String?                          // ID del banco/notificación para dedup
+  idempotencyKey   String?         @unique          // clave idempotente de ingesta
+  amountVes        Decimal         @db.Decimal(14, 2)
+  reference        String                           // solo dígitos
+  referenceLast6   String?                          // últimos 6 dígitos para índice de matching
+  eventDay         DateTime?       @db.Date         // día operativo VET (UTC-4)
+  payerPhone       String?                          // +58XXXXXXXXXX si el banco lo informa
+  payerCedula      String?                          // solo dígitos si el banco lo informa
+  payerBank        String?                          // código de banco si el banco lo informa
+  concept          String?                          // texto libre del pagador (NO es confiable)
+  rawText          String?                          // texto original de la notificación
+  receivedAt       DateTime        @default(now())
+  matchedPaymentId String?         @unique
+  createdAt        DateTime        @default(now())
 
-  matchedPayment    Payment?        @relation(fields: [matchedPaymentId], references: [id])
+  matchedPayment   Payment?        @relation(fields: [matchedPaymentId], references: [id])
 
   @@index([hotelId, reference])
+  // Índice compuesto creado CONCURRENTLY en manual_v2_concurrent_indexes.sql
+  @@index([hotelId, bankCode, referenceLast6, eventDay], map: "idx_bank_events_match_lookup")
   @@map("bank_events")
 }
 
 enum BankEventSource {
   SIMULATED
   BDV_NOTIFICATION
+  BANESCO_NOTIFICATION
+  MERCANTIL_NOTIFICATION
+  PROVINCIAL_NOTIFICATION
+  BNC_NOTIFICATION
+  BANK_API_WEBHOOK
 }
 
 enum PaymentGateway {
-  PAGO_MOVIL      // Transferencia bancaria móvil Venezuela
-  ZELLE           // Zelle USD
-  BINANCE_PAY     // Crypto / Binance
-  CASH            // Efectivo (registrado manualmente por propietario)
+  PAGO_MOVIL  // Transferencia bancaria móvil Venezuela
+  ZELLE       // Zelle USD
+  BINANCE_PAY // Crypto / Binance
+  CASH        // Efectivo (registrado manualmente por propietario)
 }
 
 enum PaymentStatus {
-  PENDING           // Iniciado, esperando acción
-  PENDING_REVIEW    // Comprobante enviado, esperando validación
-  APPROVED          // Pago confirmado
-  FAILED            // Falló
-  REFUNDED          // Devuelto
+  PENDING        // Iniciado, esperando acción
+  PENDING_REVIEW // Comprobante enviado, esperando validación
+  APPROVED       // Pago confirmado
+  FAILED         // Falló
+  REFUNDED       // Devuelto
+}
+
+// ============================================================
+// ESTADO PERSISTENTE DEL PUENTE BANCARIO ANDROID (Serverless-safe)
+// Reemplaza el Map bdvBridgeStatusByHotel en memoria
+// ============================================================
+model BdvBridgeState {
+  id                String    @id @default(uuid())
+  hotelId           String
+  bankCode          String    @default("0102")
+  pendingQueueCount Int       @default(0)
+  forwardedCount    Int       @default(0)
+  appVersion        String?
+  lastIpAddress     String?
+  lastHeartbeatAt   DateTime  @default(now()) @db.Timestamptz(3)
+  lastEventAt       DateTime? @db.Timestamptz(3)
+  lastError         String?
+  metadata          Json      @default("{}")
+  createdAt         DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime  @updatedAt @db.Timestamptz(3)
+
+  hotel             Hotel     @relation(fields: [hotelId], references: [id], onDelete: Restrict)
+
+  @@unique([hotelId, bankCode])
+  @@index([lastHeartbeatAt])
+  @@map("bdv_bridge_states")
+}
+
+// ============================================================
+// TELEMETRÍA PERSISTENTE DE DISPOSITIVOS IoT (Serverless-safe)
+// Reemplaza el Map devicesByHotel en src/utils/iotRegistry.js
+// ============================================================
+model IotDevice {
+  id            String    @id @default(uuid())
+  hotelId       String
+  deviceId      String
+  zone          String    @default("FAAC_ENTRY")
+  firmware      String    @default("ESP32-StayPass-1.0")
+  rssiDbm       Int?
+  opticalReader String    @default("GM65_READY")
+  safePhotocell String    @default("CLEAR")
+  relayState    String    @default("OPEN_NO")
+  uptimeSec     Int       @default(0)
+  ipAddress     String?
+  emulated      Boolean   @default(false)
+  pulseCount    Int       @default(0)
+  lastPulseAt   DateTime? @db.Timestamptz(3)
+  lastLatencyMs Int?
+  lastSeenAt    DateTime  @default(now()) @db.Timestamptz(3)
+  metadata      Json      @default("{}")
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime  @updatedAt @db.Timestamptz(3)
+
+  hotel         Hotel     @relation(fields: [hotelId], references: [id], onDelete: Restrict)
+
+  @@unique([hotelId, deviceId])
+  @@index([hotelId, lastSeenAt])
+  @@map("iot_devices")
 }
 
 // ============================================================
 // TOKENS QR DE ACCESO
 // ============================================================
 model AccessToken {
-  id              String      @id @default(uuid())
-  reservationId   String      @unique
-  tokenHash       String      @unique     // hash del token real (nunca guardamos el raw)
-  validFrom       DateTime
-  validUntil      DateTime
-  usedCount       Int         @default(0)
-  maxUses         Int         @default(10) // entradas + salidas
-  isActive        Boolean     @default(true)
-  createdAt       DateTime    @default(now())
+  id            String      @id @default(uuid())
+  reservationId String      @unique
+  tokenHash     String      @unique // hash del token real (nunca guardamos el raw)
+  validFrom     DateTime
+  validUntil    DateTime
+  usedCount     Int         @default(0)
+  maxUses       Int         @default(10) // entradas + salidas
+  isActive      Boolean     @default(true)
+  createdAt     DateTime    @default(now())
 
-  reservation     Reservation @relation(fields: [reservationId], references: [id])
-  accessLogs      AccessLog[]
+  reservation   Reservation @relation(fields: [reservationId], references: [id])
+  accessLogs    AccessLog[]
 
   @@map("access_tokens")
 }
 
 // ============================================================
-// LOG DE ACCESOS (Cerradura)
+// LOG DE ACCESOS (Cerradura / Barrera FAAC)
 // ============================================================
 model AccessLog {
-  id              String      @id @default(uuid())
-  accessTokenId   String
-  event           AccessEvent
-  deviceId        String?               // ID de la cerradura
-  ipAddress       String?
-  metadata        Json        @default("{}")
-  createdAt       DateTime    @default(now())
+  id             String       @id @default(uuid())
+  accessTokenId  String?              // nullable en v2 para auditar escaneos DENIED sin token válido
+  hotelId        String?              // Fase 1 v2 (aditiva para consultas tenant sin JOIN)
+  idempotencyKey String?      @unique // dedup de offline-sync ESP32
+  event          AccessEvent
+  deviceId       String?              // ID de la cerradura / barrera
+  ipAddress      String?
+  metadata       Json         @default("{}")
+  createdAt      DateTime     @default(now())
 
-  accessToken     AccessToken @relation(fields: [accessTokenId], references: [id])
+  accessToken    AccessToken? @relation(fields: [accessTokenId], references: [id], onDelete: Restrict)
+  hotel          Hotel?       @relation(fields: [hotelId], references: [id], onDelete: SetNull)
 
+  // Índices creados CONCURRENTLY en manual_v2_concurrent_indexes.sql
+  @@index([accessTokenId, createdAt(sort: Desc)], map: "idx_access_logs_token_created")
+  @@index([hotelId, createdAt(sort: Desc)], map: "idx_access_logs_hotel_created")
   @@map("access_logs")
 }
 
 enum AccessEvent {
-  OPEN        // Puerta abierta
-  CLOSE       // Puerta cerrada
-  DENIED      // Acceso denegado
-  EXPIRED     // Token expirado al intentar usar
-  CHECKOUT    // Check-out manual desde app
+  OPEN     // Puerta abierta
+  CLOSE    // Puerta cerrada
+  DENIED   // Acceso denegado
+  EXPIRED  // Token expirado al intentar usar
+  CHECKOUT // Check-out manual desde app
+}
+
+// ============================================================
+// AUDITORÍA DE ACCIONES CRÍTICAS (Multi-tenant SaaS)
+// ============================================================
+model AuditLog {
+  id         String         @id @default(uuid())
+  hotelId    String?
+  actorType  AuditActorType
+  actorId    String?
+  action     AuditAction
+  entityType String
+  entityId   String?
+  ipAddress  String?
+  userAgent  String?
+  metadata   Json           @default("{}") // nunca PII en claro, PINs, passwords, OTPs ni QR raw
+  createdAt  DateTime       @default(now()) @db.Timestamptz(3)
+
+  hotel      Hotel?         @relation(fields: [hotelId], references: [id], onDelete: SetNull)
+
+  @@index([hotelId, createdAt])
+  @@index([entityType, entityId])
+  @@index([actorType, actorId, createdAt])
+  @@map("audit_logs")
+}
+
+enum AuditActorType {
+  OWNER
+  HOTEL_MEMBER
+  GUEST
+  SYSTEM
+  IOT_DEVICE
+  BANK_BRIDGE
+  WEBHOOK
+  CRON
+}
+
+enum AuditAction {
+  PAYMENT_CONFIRMED_MANUAL
+  PAYMENT_CONFIRMED_AUTO
+  PAYMENT_REJECTED
+  PAYMENT_REFUNDED
+  BANK_EVENT_RECEIVED
+  RESERVATION_CANCELLED
+  RESERVATION_EXPIRED
+  RESERVATION_CHECKOUT
+  FAAC_PULSE_OWNER
+  FAAC_PULSE_GUEST
+  FAAC_RELAY_CONFIG_UPDATED
+  STAFF_CREATED
+  STAFF_UPDATED
+  STAFF_DEACTIVATED
+  HOTEL_UPDATED
+  HOTEL_DELETED
+  ROOM_CREATED
+  ROOM_UPDATED
+  ROOM_DELETED
+  ROOM_STATUS_CHANGED
+  SUBSCRIPTION_CHANGED
+  AUTH_LOGIN
+  AUTH_LOGOUT
+  AUTH_REFRESH_REUSE_DETECTED
+  AUTH_PASSWORD_RESET
+  OTP_VERIFIED
+  OTP_LOCKED
+  REVIEW_CREATED
+  OTHER
 }

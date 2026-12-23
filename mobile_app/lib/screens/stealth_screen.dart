@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:pms_guest_app/core/secure_store.dart';
 
 /// Pantalla de Camuflaje Discreto ("Stealth Mode"):
 /// Funciona como una calculadora real de bolsillo sin ningún rastro visual de hoteles o QR.
@@ -23,18 +24,41 @@ class StealthCalculatorScreen extends StatefulWidget {
 
   static Future<String> getSavedPin() async {
     try {
+      final securePin = await SecureStore.read(_pinKey);
+      if (securePin != null && securePin.isNotEmpty) {
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          if (prefs.containsKey(_pinKey)) {
+            await prefs.remove(_pinKey);
+          }
+        } catch (_) {}
+        return securePin;
+      }
+
       final prefs = await SharedPreferences.getInstance();
-      return prefs.getString(_pinKey) ?? '2409';
+      final legacyPin = prefs.getString(_pinKey);
+      if (legacyPin != null && legacyPin.isNotEmpty) {
+        if (await SecureStore.write(_pinKey, legacyPin)) {
+          await prefs.remove(_pinKey);
+        }
+        return legacyPin;
+      }
+      return '2409';
     } catch (_) {
       return '2409';
     }
   }
 
   static Future<void> savePin(String pin) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_pinKey, pin);
-    } catch (_) {}
+    final saved = await SecureStore.write(_pinKey, pin);
+    if (saved) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        if (prefs.containsKey(_pinKey)) {
+          await prefs.remove(_pinKey);
+        }
+      } catch (_) {}
+    }
   }
 
   @override

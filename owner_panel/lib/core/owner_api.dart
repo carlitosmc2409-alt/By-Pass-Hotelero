@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart' show kDebugMode, kIsWeb;
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:pms_owner_panel/core/secure_store.dart';
 
 class OwnerApiException implements Exception {
   final int statusCode;
@@ -78,27 +79,54 @@ class OwnerApiClient {
       _cleaningHotelId = null;
       _cleaningHotelName = null;
       _staffName = null;
-      _clearStoredTokens();
+      unawaited(_clearStoredTokens());
     }
   }
 
   Future<bool> restoreSession() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final savedUrl = prefs.getString(_kCustomApiUrlKey);
-      if (savedUrl != null && savedUrl.isNotEmpty) {
-        baseUrl = savedUrl;
+      SharedPreferences? prefs;
+      try {
+        prefs = await SharedPreferences.getInstance();
+        final savedUrl = prefs.getString(_kCustomApiUrlKey);
+        if (savedUrl != null && savedUrl.isNotEmpty) {
+          baseUrl = savedUrl;
+        }
+      } catch (_) {}
+
+      var access = await SecureStore.read(_kAccessKey);
+      var refresh = await SecureStore.read(_kRefreshKey);
+
+      if (prefs != null) {
+        if (access != null && access.isNotEmpty) {
+          // Limpiar posibles copias heredadas en texto plano
+          if (prefs.containsKey(_kAccessKey)) await prefs.remove(_kAccessKey);
+          if (prefs.containsKey(_kRefreshKey)) await prefs.remove(_kRefreshKey);
+        } else {
+          final legacyAccess = prefs.getString(_kAccessKey);
+          if (legacyAccess != null && legacyAccess.isNotEmpty) {
+            access = legacyAccess;
+            if (await SecureStore.write(_kAccessKey, legacyAccess)) {
+              await prefs.remove(_kAccessKey);
+            }
+            final legacyRefresh = prefs.getString(_kRefreshKey);
+            if (legacyRefresh != null && legacyRefresh.isNotEmpty) {
+              refresh = legacyRefresh;
+              if (await SecureStore.write(_kRefreshKey, legacyRefresh)) {
+                await prefs.remove(_kRefreshKey);
+              }
+            }
+          }
+        }
       }
-      final access = prefs.getString(_kAccessKey);
-      final refresh = prefs.getString(_kRefreshKey);
-      final savedRole = prefs.getString(_kRoleKey) ?? 'OWNER';
+
       if (access != null && access.isNotEmpty) {
         _accessToken = access;
         _refreshToken = refresh;
-        _role = savedRole;
-        _cleaningHotelId = prefs.getString(_kCleaningHotelIdKey);
-        _cleaningHotelName = prefs.getString(_kCleaningHotelNameKey);
-        _staffName = prefs.getString(_kStaffNameKey);
+        _role = prefs?.getString(_kRoleKey) ?? 'OWNER';
+        _cleaningHotelId = prefs?.getString(_kCleaningHotelIdKey);
+        _cleaningHotelName = prefs?.getString(_kCleaningHotelNameKey);
+        _staffName = prefs?.getString(_kStaffNameKey);
         return true;
       }
     } catch (_) {}
@@ -120,15 +148,23 @@ class OwnerApiClient {
     _cleaningHotelName = cleaningHotelName;
     _staffName = staffName;
 
+    final accessSaved = await SecureStore.write(_kAccessKey, access);
+    var refreshSaved = false;
+    if (refresh != null) {
+      refreshSaved = await SecureStore.write(_kRefreshKey, refresh);
+    } else {
+      await SecureStore.delete(_kRefreshKey);
+    }
+
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_kAccessKey, access);
-      await prefs.setString(_kRoleKey, role);
-      if (refresh != null) {
-        await prefs.setString(_kRefreshKey, refresh);
-      } else {
+      if (accessSaved && prefs.containsKey(_kAccessKey)) {
+        await prefs.remove(_kAccessKey);
+      }
+      if ((refresh == null || refreshSaved) && prefs.containsKey(_kRefreshKey)) {
         await prefs.remove(_kRefreshKey);
       }
+      await prefs.setString(_kRoleKey, role);
       if (cleaningHotelId != null) {
         await prefs.setString(_kCleaningHotelIdKey, cleaningHotelId);
       } else {
@@ -148,6 +184,9 @@ class OwnerApiClient {
   }
 
   Future<void> _clearStoredTokens() async {
+    await SecureStore.delete(_kAccessKey);
+    await SecureStore.delete(_kRefreshKey);
+
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove(_kAccessKey);

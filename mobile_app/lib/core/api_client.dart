@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart' show kDebugMode, kIsWeb;
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:pms_guest_app/core/secure_store.dart';
 import '../models/models.dart';
 
 class ApiException implements Exception {
@@ -75,23 +76,71 @@ class ApiClient {
     _accessToken = token;
     if (token == null) {
       _refreshToken = null;
-      _clearStoredTokens();
+      unawaited(_clearStoredTokens());
     }
   }
 
   Future<bool> restoreSession() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final savedUrl = prefs.getString(_kCustomApiUrlKey);
-      if (savedUrl != null && savedUrl.isNotEmpty) {
-        baseUrl = savedUrl;
+      SharedPreferences? prefs;
+      try {
+        prefs = await SharedPreferences.getInstance();
+        final savedUrl = prefs.getString(_kCustomApiUrlKey);
+        if (savedUrl != null && savedUrl.isNotEmpty) {
+          baseUrl = savedUrl;
+        }
+        _currentRole = prefs.getString(_kRoleKey) ?? 'GUEST';
+        _currentHotelId = prefs.getString(_kHotelIdKey);
+        _currentHotelName = prefs.getString(_kHotelNameKey);
+        _staffName = prefs.getString(_kStaffNameKey);
+      } catch (_) {}
+
+      // Migración única de llaves offline_qr_* heredadas desde SharedPreferences
+      if (prefs != null) {
+        final legacyOfflineKeys = prefs
+            .getKeys()
+            .where((k) => k.startsWith('offline_qr_'))
+            .toList();
+        for (final key in legacyOfflineKeys) {
+          final legacyValue = prefs.getString(key);
+          if (legacyValue == null || legacyValue.isEmpty) {
+            await prefs.remove(key);
+            continue;
+          }
+          final existing = await SecureStore.read(key);
+          if (existing != null && existing.isNotEmpty) {
+            await prefs.remove(key);
+          } else if (await SecureStore.write(key, legacyValue)) {
+            await prefs.remove(key);
+          }
+        }
       }
-      final access = prefs.getString(_kAccessKey);
-      final refresh = prefs.getString(_kRefreshKey);
-      _currentRole = prefs.getString(_kRoleKey) ?? 'GUEST';
-      _currentHotelId = prefs.getString(_kHotelIdKey);
-      _currentHotelName = prefs.getString(_kHotelNameKey);
-      _staffName = prefs.getString(_kStaffNameKey);
+
+      var access = await SecureStore.read(_kAccessKey);
+      var refresh = await SecureStore.read(_kRefreshKey);
+
+      if (prefs != null) {
+        if (access != null && access.isNotEmpty) {
+          // Limpiar posibles copias heredadas en texto plano
+          if (prefs.containsKey(_kAccessKey)) await prefs.remove(_kAccessKey);
+          if (prefs.containsKey(_kRefreshKey)) await prefs.remove(_kRefreshKey);
+        } else {
+          final legacyAccess = prefs.getString(_kAccessKey);
+          if (legacyAccess != null && legacyAccess.isNotEmpty) {
+            access = legacyAccess;
+            if (await SecureStore.write(_kAccessKey, legacyAccess)) {
+              await prefs.remove(_kAccessKey);
+            }
+            final legacyRefresh = prefs.getString(_kRefreshKey);
+            if (legacyRefresh != null && legacyRefresh.isNotEmpty) {
+              refresh = legacyRefresh;
+              if (await SecureStore.write(_kRefreshKey, legacyRefresh)) {
+                await prefs.remove(_kRefreshKey);
+              }
+            }
+          }
+        }
+      }
 
       if (access != null && access.isNotEmpty) {
         _accessToken = access;
@@ -117,15 +166,23 @@ class ApiClient {
     _currentHotelName = hotelName;
     _staffName = staffName;
 
+    final accessSaved = await SecureStore.write(_kAccessKey, access);
+    var refreshSaved = false;
+    if (refresh != null) {
+      refreshSaved = await SecureStore.write(_kRefreshKey, refresh);
+    } else {
+      await SecureStore.delete(_kRefreshKey);
+    }
+
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_kAccessKey, access);
-      await prefs.setString(_kRoleKey, role);
-      if (refresh != null) {
-        await prefs.setString(_kRefreshKey, refresh);
-      } else {
+      if (accessSaved && prefs.containsKey(_kAccessKey)) {
+        await prefs.remove(_kAccessKey);
+      }
+      if ((refresh == null || refreshSaved) && prefs.containsKey(_kRefreshKey)) {
         await prefs.remove(_kRefreshKey);
       }
+      await prefs.setString(_kRoleKey, role);
       if (hotelId != null) {
         await prefs.setString(_kHotelIdKey, hotelId);
       } else {
@@ -149,6 +206,17 @@ class ApiClient {
     _currentHotelId = null;
     _currentHotelName = null;
     _staffName = null;
+
+    await SecureStore.delete(_kAccessKey);
+    await SecureStore.delete(_kRefreshKey);
+    // Limpiar solo llaves QR offline cacheadas sin borrar datos no relacionados (ej. PIN discreto)
+    final allSecure = await SecureStore.readAll();
+    for (final key in allSecure.keys) {
+      if (key.startsWith('offline_qr_')) {
+        await SecureStore.delete(key);
+      }
+    }
+
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove(_kAccessKey);
@@ -157,8 +225,9 @@ class ApiClient {
       await prefs.remove(_kHotelIdKey);
       await prefs.remove(_kHotelNameKey);
       await prefs.remove(_kStaffNameKey);
-      // Limpiar llaves QR offline cacheadas al cerrar sesión (dispositivos compartidos)
-      final offlineKeys = prefs.getKeys().where((k) => k.startsWith('offline_qr_')).toList();
+      // Limpiar llaves QR offline heredadas en texto plano al cerrar sesión
+      final offlineKeys =
+          prefs.getKeys().where((k) => k.startsWith('offline_qr_')).toList();
       for (final key in offlineKeys) {
         await prefs.remove(key);
       }
@@ -660,16 +729,30 @@ class ApiClient {
       final data = await _decodeObj(res);
       final qr = QrAccessData.fromJson(data);
 
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setString(cacheKey, jsonEncode(qr.toJson()));
-      } catch (_) {}
+      final saved = await SecureStore.write(cacheKey, jsonEncode(qr.toJson()));
+      if (saved) {
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          if (prefs.containsKey(cacheKey)) {
+            await prefs.remove(cacheKey);
+          }
+        } catch (_) {}
+      }
 
       return qr;
     } catch (e) {
       try {
-        final prefs = await SharedPreferences.getInstance();
-        final cachedStr = prefs.getString(cacheKey);
+        var cachedStr = await SecureStore.read(cacheKey);
+        if (cachedStr == null || cachedStr.isEmpty) {
+          final prefs = await SharedPreferences.getInstance();
+          final legacyStr = prefs.getString(cacheKey);
+          if (legacyStr != null && legacyStr.isNotEmpty) {
+            cachedStr = legacyStr;
+            if (await SecureStore.write(cacheKey, legacyStr)) {
+              await prefs.remove(cacheKey);
+            }
+          }
+        }
         if (cachedStr != null && cachedStr.isNotEmpty) {
           final cachedMap = jsonDecode(cachedStr) as Map<String, dynamic>;
           final cachedQr = QrAccessData.fromJson({
